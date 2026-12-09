@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "profile_name": "desktop-deepseek-v4-flash",
+  "model_family": "deepseek-v4-flash",
+  "description": "Desktop profile: 9070 XT 16G + RTX 3080 10G + 64G RAM + AVX-512. Target ~103-107 GB. True 3-tier: GPU + RAM + NVMe mmap.",
+  "hardware": {
+    "host_class": "desktop",
+    "cpu": {
+      "model": "12th Gen Intel(R) Core(TM) i7-12700KF",
+      "physical_cores": 8,
+      "logical_threads": 16,
+      "numa_nodes": 1,
+      "isa": "AVX512F/BW/DQ/VL + AVX512-VNNI + AVX-VNNI + VBMI/VBMI2 + BF16 + FP16 + FMA + BMI2",
+      "required_flags": [
+        "avx2",
+        "avx512f",
+        "avx512bw",
+        "avx512dq",
+        "avx512vl",
+        "avx512_vnni",
+        "avx512_bf16",
+        "fma",
+        "f16c",
+        "bmi2"
+      ],
+      "optional_flags": [
+        "avx512vbmi",
+        "avx512_vbmi2",
+        "avx512_fp16",
+        "avx512ifma",
+        "avx512_bitalg",
+        "avx512_vpopcntdq",
+        "avx512_vp2intersect"
+      ],
+      "native_build_required": true
+    },
+    "ram_gib": 62,
+    "nvme": {
+      "role": "cold_capacity_tier",
+      "note": "NVMe is a capacity tier, not a normal per-token streaming tier. Use mmap -> OS/page-cache or explicit RAM cache -> pinned RAM where useful -> GPU hot cache."
+    },
+    "devices": [
+      {
+        "id": "amd-9070xt",
+        "name": "Radeon RX 9070 XT",
+        "class": "rdna4",
+        "vram_gib": 16,
+        "preferred_backend": "vulkan",
+        "role": "hottest_static_high_value_tensors",
+        "pci_bdf": "0000:06:00.0",
+        "pci_id": "1002:7550",
+        "backend_required": "vulkan",
+        "backend_forbidden_for_primary": "cuda"
+      },
+      {
+        "id": "nvidia-3080",
+        "name": "RTX 3080",
+        "class": "cuda_sm86",
+        "vram_gib": 10,
+        "preferred_backend": "cuda",
+        "role": "hottest_static_high_value_tensors",
+        "pci_bdf": "0000:01:00.0",
+        "pci_id": "10de:2206",
+        "compute_capability": "8.6",
+        "backend_required": "cuda",
+        "vulkan_duplicate_must_not_be_selected": true
+      }
+    ],
+    "installed_ram_class_gib": 64,
+    "ram_headroom_gib": 8
+  },
+  "quantization": {
+    "target_size_gib": "103-107",
+    "base": "iq2_m",
+    "token_embedding": "q8_0",
+    "output": "q8_0",
+    "shared_layers": "q4_k_to_q6_k",
+    "routed_experts": "iq2_m_with_jlens_sensitive_banks_iq3_s",
+    "policy": "JLens-guided heterogeneous quant. Do NOT pretend the 105 GB artifact must be physically resident. Do NOT implement read cold expert from SSD synchronously every token.",
+    "residency_target": {
+      "gpu_useful_weights_cache_gib": "20-22",
+      "ram_model_working_set_gib": "50-56",
+      "remaining_cold_capacity": "mmap/NVMe"
+    }
+  },
+  "expert_tier": {
+    "mode": "three_tier_gpu_ram_nvme",
+    "hot_slots": "auto_per_owner_device",
+    "tmax": 16,
+    "adapt": true,
+    "predict": true,
+    "ram_pool_gib": 44,
+    "pread_ring": true,
+    "vram_reserve_mib": {
+      "amd-9070xt": 4096,
+      "nvidia-3080": 2048
+    },
+    "decode_policy": "GPU: hottest/static/high-value tensors. RAM: active expert working set. NVMe mmap: genuinely cold expert capacity. Exact values dynamically limited by available RAM and context allocation.",
+    "prefill_policy": "Use AVX-512 heavily for CPU-MoE prefill. Asynchronous expert streaming from RAM/NVMe.",
+    "rule": "Experts never execute on a non-owner GPU; hot/medium/cold changes residency, never quant type."
+  },
+  "runtime": {
+    "split_mode": "layer",
+    "expert_env": {
+      "LLAMA_EXPERT_ADAPT": "1",
+      "LLAMA_EXPERT_PREDICT": "1",
+      "LLAMA_EXPERT_TMAX": "16",
+      "LLAMA_EXPERT_RAMPOOL": "44",
+      "LLAMA_EXPERT_PREAD": "1",
+      "LLAMA_EXPERT_VRAM_RESERVE_MB": "3072",
+      "LLAMA_EXPERT_VRAM_RESERVE_MB_0": "4096",
+      "LLAMA_EXPERT_VRAM_RESERVE_MB_1": "2048"
+    }
+  },
+  "topology": {
+    "preferred": "whole_node_split",
+    "note": "Large model requires whole-node heterogeneous placement with NVMe backing."
+  },
+  "build_requirements": {
+    "script": "scripts/build-desktop-native.sh",
+    "must_expose": [
+      "AMD Radeon RX 9070 XT through Vulkan",
+      "NVIDIA GeForce RTX 3080 through CUDA"
+    ],
+    "must_not_accept": [
+      "RTX 3080 only through Vulkan"
+    ],
+    "cpu_native": true
+  }
+}

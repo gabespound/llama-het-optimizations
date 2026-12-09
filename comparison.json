@@ -1,0 +1,52 @@
+{
+  "model": "/tmp/stub-model.gguf",
+  "build_dir": "build-mixed",
+  "tests": {
+    "A": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "B": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "C": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "D": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "E": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "F": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "G": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "H": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "I": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    },
+    "J": {
+      "status": "ERROR",
+      "error": "[Errno 2] No such file or directory: 'build-mixed/llama-server'"
+    }
+  },
+  "summary": {
+    "passed": 0,
+    "failed": 10,
+    "skipped": 0,
+    "total": 10
+  }
+}

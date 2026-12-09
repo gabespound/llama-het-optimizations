@@ -1,0 +1,6 @@
+integration=v3-known-conflicts
+pr_base=4d19b287691e8f47fc303be420f630c40ec45684
+pr_head=035e22731a7fd70b9854b3a2d64ec68e9b1a45d3
+bringup_sha=7f2ccc0694d90492e96bf5b3e19ed6ebdc5f3269
+backup=/opt/llm_serve/llama-wackmall-mixed/.qwen4exp-v3-backup-20260826-170328
+known_conflict_regions_resolved=11

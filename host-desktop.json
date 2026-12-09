@@ -1,0 +1,339 @@
+{
+  "schema_version": 1,
+  "probe_timestamp": "2026-08-11T22:15:05Z",
+  "host": {
+    "os": "Linux",
+    "os_release": "7.1.6-1-cachyos",
+    "machine": "x86_64"
+  },
+  "cpu": {
+    "model": "12th Gen Intel(R) Core(TM) i7-12700KF",
+    "physical_cores": 8,
+    "logical_threads": 16,
+    "threads_per_core": 2.0,
+    "numa_nodes": [
+      0
+    ],
+    "avx": {
+      "avx": true,
+      "avx2": true,
+      "avx_vnni": true,
+      "avx512f": true,
+      "avx512cd": true,
+      "avx512bw": true,
+      "avx512dq": true,
+      "avx512vl": true,
+      "avx512ifma": true,
+      "avx512vbmi": true,
+      "avx512vbmi2": true,
+      "avx512vnni": true,
+      "avx512bf16": true,
+      "avx512fp16": true,
+      "avx512bitalg": true,
+      "avx512vpopcntdq": true,
+      "avx512vp2intersect": true,
+      "fma": true,
+      "f16c": true,
+      "bmi2": true
+    },
+    "raw_flags": [
+      "3dnowprefetch",
+      "abm",
+      "acpi",
+      "adx",
+      "aes",
+      "aperfmperf",
+      "apic",
+      "arat",
+      "arch_capabilities",
+      "arch_lbr",
+      "arch_perfmon",
+      "art",
+      "avx",
+      "avx2",
+      "avx512_bf16",
+      "avx512_bitalg",
+      "avx512_fp16",
+      "avx512_vbmi2",
+      "avx512_vnni",
+      "avx512_vp2intersect",
+      "avx512_vpopcntdq",
+      "avx512bw",
+      "avx512cd",
+      "avx512dq",
+      "avx512f",
+      "avx512ifma",
+      "avx512vbmi",
+      "avx512vl",
+      "avx_vnni",
+      "bmi1",
+      "bmi2",
+      "bts",
+      "cat_l2",
+      "cdp_l2",
+      "clflush",
+      "clflushopt",
+      "clwb",
+      "cmov",
+      "constant_tsc",
+      "cpuid",
+      "cpuid_fault",
+      "cx16",
+      "cx8",
+      "de",
+      "ds_cpl",
+      "dtes64",
+      "dtherm",
+      "dts",
+      "epb",
+      "ept",
+      "ept_ad",
+      "erms",
+      "est",
+      "f16c",
+      "flexpriority",
+      "flush_l1d",
+      "fma",
+      "fpu",
+      "fsgsbase",
+      "fsrm",
+      "fxsr",
+      "gfni",
+      "hfi",
+      "ht",
+      "hwp",
+      "hwp_act_window",
+      "hwp_epp",
+      "hwp_notify",
+      "hwp_pkg_req",
+      "ibpb",
+      "ibrs",
+      "ibrs_enhanced",
+      "ibt",
+      "ida",
+      "intel_pt",
+      "invpcid",
+      "lahf_lm",
+      "lm",
+      "mca",
+      "mce",
+      "md_clear",
+      "mmx",
+      "monitor",
+      "movbe",
+      "movdir64b",
+      "movdiri",
+      "msr",
+      "mtrr",
+      "nonstop_tsc",
+      "nopl",
+      "nx",
+      "ospke",
+      "pae",
+      "pat",
+      "pbe",
+      "pclmulqdq",
+      "pdcm",
+      "pdpe1gb",
+      "pebs",
+      "pge",
+      "pku",
+      "pln",
+      "pni",
+      "popcnt",
+      "pse",
+      "pse36",
+      "pts",
+      "rdpid",
+      "rdrand",
+      "rdseed",
+      "rdt_a",
+      "rdtscp",
+      "rep_good",
+      "sdbg",
+      "sep",
+      "serialize",
+      "sha_ni",
+      "smap",
+      "smep",
+      "split_lock_detect",
+      "ss",
+      "ssbd",
+      "sse",
+      "sse2",
+      "sse4_1",
+      "sse4_2",
+      "ssse3",
+      "stibp",
+      "syscall",
+      "tm",
+      "tm2",
+      "tpr_shadow",
+      "tsc",
+      "tsc_adjust",
+      "tsc_deadline_timer",
+      "tsc_known_freq",
+      "umip",
+      "user_shstk",
+      "vaes",
+      "vme",
+      "vmx",
+      "vnmi",
+      "vpclmulqdq",
+      "vpid",
+      "waitpkg",
+      "x2apic",
+      "xgetbv1",
+      "xsave",
+      "xsavec",
+      "xsaveopt",
+      "xsaves",
+      "xtopology",
+      "xtpr"
+    ]
+  },
+  "memory": {
+    "mem_total_kb": 65645672,
+    "mem_total_gib": 62.6,
+    "swap_total_kb": 65645564,
+    "swap_total_gib": 62.6
+  },
+  "nvme": [
+    {
+      "name": "nvme0n1",
+      "size_bytes": 2000398934016,
+      "size_gib": 1863.0,
+      "model": "Samsung SSD 970 EVO Plus 2TB"
+    },
+    {
+      "name": "nvme1n1",
+      "size_bytes": 2000398934016,
+      "size_gib": 1863.0,
+      "model": "Samsung SSD 970 EVO Plus 2TB"
+    }
+  ],
+  "gpus": {
+    "raw": {
+      "nvidia": [
+        {
+          "backend": "cuda",
+          "device_index": 0,
+          "name": "NVIDIA GeForce RTX 3080",
+          "uuid": "GPU-a8a27b0b-3f4b-c1df-80f0-d3d2c8cd9de3",
+          "pci_bdf": "00000000:01:00.0",
+          "vram_mib": 10240,
+          "vram_free_mib": 9861,
+          "compute_capability": "8.6"
+        }
+      ],
+      "amd_pci": [
+        {
+          "pci_bdf": "0000:06:00.0",
+          "description": "0000:06:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070/9070 XT/9070 GRE] [1002:7550] (rev c0)",
+          "device_id": "7550",
+          "arch_guess": "gfx1201",
+          "backend": "unknown"
+        }
+      ],
+      "vulkan": [
+        {
+          "backend": "vulkan",
+          "vulkan_device_index": 0,
+          "api_version": "1.4.354",
+          "name": "AMD Radeon RX 9070 XT (RADV GFX1201)",
+          "driver": "radv"
+        },
+        {
+          "backend": "vulkan",
+          "vulkan_device_index": 1,
+          "api_version": "1.4.341",
+          "name": "NVIDIA GeForce RTX 3080",
+          "driver": "NVIDIA"
+        }
+      ],
+      "hip": [
+        {
+          "backend": "hip",
+          "name": "12th Gen Intel(R) Core(TM) i7-12700KF"
+        },
+        {
+          "backend": "hip",
+          "name": "gfx1201"
+        },
+        {
+          "backend": "hip",
+          "name": "amdgcn-amd-amdhsa--gfx1201"
+        },
+        {
+          "backend": "hip",
+          "name": "amdgcn-amd-amdhsa--gfx12-generic"
+        }
+      ]
+    },
+    "physical_devices": [
+      {
+        "stable_id": "0000:01:00.0",
+        "pci_bdf": "00000000:01:00.0",
+        "backends": {
+          "cuda": {
+            "device_index": 0,
+            "name": "NVIDIA GeForce RTX 3080",
+            "uuid": "GPU-a8a27b0b-3f4b-c1df-80f0-d3d2c8cd9de3",
+            "pci_bdf": "00000000:01:00.0",
+            "vram_mib": 10240,
+            "vram_free_mib": 9861,
+            "compute_capability": "8.6"
+          },
+          "vulkan": {
+            "vulkan_device_index": 1,
+            "api_version": "1.4.341",
+            "name": "NVIDIA GeForce RTX 3080",
+            "driver": "NVIDIA"
+          }
+        },
+        "name": "NVIDIA GeForce RTX 3080",
+        "vram_mib": 10240,
+        "vram_gib": 10.0,
+        "arch": "sm_86",
+        "type": "nvidia"
+      },
+      {
+        "stable_id": "0000:06:00.0",
+        "pci_bdf": "0000:06:00.0",
+        "backends": {
+          "vulkan": {
+            "vulkan_device_index": 0,
+            "api_version": "1.4.354",
+            "name": "AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "driver": "radv"
+          }
+        },
+        "name": "AMD Radeon RX 9070 XT (RADV GFX1201)",
+        "vram_mib": 0,
+        "vram_gib": 0,
+        "arch": "gfx1201",
+        "type": "amd"
+      }
+    ]
+  },
+  "build_recommendations": {
+    "cpu_kernel_tier": "AVX512F + AVX512BW + AVX512DQ + AVX512VL + AVX512_VNNI + AVX512_VBMI + AVX512_BF16 + FMA + F16C + BMI2",
+    "avx512_vnni": true,
+    "avx512_bf16": true,
+    "avx512_fp16": true,
+    "native_compile_expect": [
+      "__AVX512F__",
+      "__AVX512VNNI__",
+      "__AVX512BF16__",
+      "__AVX512FP16__",
+      "__AVXVNNI__"
+    ],
+    "cuda_architectures": [
+      "86"
+    ],
+    "has_vulkan": true,
+    "has_hip": false,
+    "hip_architectures": [],
+    "cmake_command_template": "cmake -S . -B build-NATIVE -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_CPU_REPACK=ON -DGGML_BACKEND_DL=OFF -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_VULKAN=ON -DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON -DLLAMA_CURL=ON"
+  }
+}

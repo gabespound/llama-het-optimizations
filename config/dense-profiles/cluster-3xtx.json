@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "model_key": "dense-cluster-3xtx",
+  "devices": [
+    {"name": "RX 7900 XTX 0", "backend": "vulkan", "arch": "gfx1100", "vram_mib": 24576},
+    {"name": "RX 7900 XTX 1", "backend": "vulkan", "arch": "gfx1100", "vram_mib": 24576},
+    {"name": "RX 7900 XTX 2", "backend": "vulkan", "arch": "gfx1100", "vram_mib": 24576}
+  ],
+  "n_gpu_layers": "all",
+  "ctx_size": 32768,
+  "ubatch_size": 1024,
+  "tensor_split": [9, 9, 9],
+  "max_layer_transitions": 3,
+  "score_tg_weight": 0.85,
+  "threads": 24,
+  "threads_batch": 24
+}

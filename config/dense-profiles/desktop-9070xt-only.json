@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "model_key": "dense-desktop-9070xt-only",
+  "hardware": {"devices": [
+    {"name": "Radeon RX 9070 XT", "preferred_backend": "vulkan", "class": "gfx1201", "vram_gib": 16}
+  ]},
+  "n_gpu_layers": "all",
+  "ctx_size": 32768,
+  "ubatch_size": 1024,
+  "tensor_split": [16],
+  "max_layer_transitions": 0,
+  "score_tg_weight": 0.80,
+  "threads": 8,
+  "threads_batch": 8
+}

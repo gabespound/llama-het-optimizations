@@ -1,0 +1,477 @@
+from __future__ import annotations
+
+from typing import Iterable, TYPE_CHECKING
+
+import torch
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+from .base import ModelBase, TextModel, gguf, logger
+
+from .deepseek import DeepseekV2Model
+
+
+@ModelBase.register("Glm4ForCausalLM", "Glm4vForConditionalGeneration")
+class Glm4Model(TextModel):
+    model_arch = gguf.MODEL_ARCH.GLM4
+    use_mrope = False
+    partial_rotary_factor = 0.5
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.partial_rotary_factor = self.rope_parameters.get("partial_rotary_factor", 0.5)
+        if "mrope_section" in self.rope_parameters:
+            self.use_mrope = True
+            logger.info("Q/K weight will need to be permuted for M-RoPE")
+
+    def set_vocab(self):
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=True)
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        tokens, toktypes, tokpre = self.get_vocab_base()
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(tokpre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        special_vocab._set_special_token("eos", tokenizer.get_added_vocab()["<|endoftext|>"])  # ty: ignore[unresolved-attribute]
+        special_vocab._set_special_token("eot", tokenizer.get_added_vocab()["<|user|>"])  # ty: ignore[unresolved-attribute]
+        special_vocab._set_special_token("unk", tokenizer.get_added_vocab()["<|endoftext|>"])  # ty: ignore[unresolved-attribute]
+        special_vocab._set_special_token("bos", tokenizer.get_added_vocab()["<|endoftext|>"])  # ty: ignore[unresolved-attribute]
+        special_vocab.add_to_gguf(self.gguf_writer)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if (rope_dim := self.hparams.get("head_dim")) is None:
+            rope_dim = self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
+        self.gguf_writer.add_rope_dimension_count(int(rope_dim * self.partial_rotary_factor))
+
+    @staticmethod
+    def normal_to_neox(weights: Tensor, n_head: int, n_head_kv: int, head_dim: int, partial_rotary_factor: float) -> Tensor:
+        orig_shape = weights.shape
+        if len(orig_shape) == 1:
+            weights = weights.unsqueeze(1)  # [out_dim, 1]
+        if len(weights.shape) != 2:
+            raise ValueError("Only 1D and 2D tensors are supported.")
+        n_effective_heads = weights.shape[0] // head_dim
+        if n_head_kv is not None and n_effective_heads != n_head:
+            if n_effective_heads != n_head_kv:
+                raise AssertionError(f"Mismatch in effective heads: computed {n_effective_heads}, expected {n_head} or {n_head_kv}")
+        rotary_dim = int(head_dim * partial_rotary_factor)
+        if rotary_dim % 2 != 0:
+            raise ValueError("rotary_dim must be even.")
+        reshaped = weights.reshape(n_effective_heads, head_dim, -1)
+        rot_part = reshaped[:, :rotary_dim, :]
+        non_rot_part = reshaped[:, rotary_dim:, :]
+        permuted_rot = torch.cat((rot_part[:, ::2, :], rot_part[:, 1::2, :]), dim=1)
+        combined = torch.cat((permuted_rot, non_rot_part), dim=1)
+        result = combined.reshape(weights.shape)
+        return result if len(orig_shape) != 1 else result.squeeze(1)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if self.use_mrope:
+            n_head = self.hparams["num_attention_heads"]
+            n_kv_head = self.hparams["num_key_value_heads"]
+            n_embd = self.hparams["hidden_size"]
+            head_dim = self.hparams.get("head_dim", n_embd // n_head)
+            # because llama.cpp M-RoPE kernel only supports Neox ordering, we have to permute the weights here
+            if name.endswith(("q_proj.weight", "q_proj.bias")):
+                data_torch = Glm4Model.normal_to_neox(data_torch, n_head, n_head, head_dim, self.partial_rotary_factor)
+            if name.endswith(("k_proj.weight", "k_proj.bias")):
+                data_torch = Glm4Model.normal_to_neox(data_torch, n_head, n_kv_head, head_dim, self.partial_rotary_factor)
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("GlmOcrForConditionalGeneration")
+class GlmOCRModel(Glm4Model):
+    model_arch = gguf.MODEL_ARCH.GLM4
+    use_mrope = False
+    partial_rotary_factor = 0.5
+
+    # Note: GLM-OCR is the same as GLM4, but with an extra NextN/MTP prediction layer
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # GLM-OCR has num_hidden_layers + 1 actual layers (including NextN layer)
+        self.block_count = self.hparams["num_hidden_layers"] + self.hparams.get("num_nextn_predict_layers", 0)
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        # NextN/MTP prediction layers
+        if (num_nextn_predict_layers := self.hparams.get("num_nextn_predict_layers")) is not None:
+            self.gguf_writer.add_nextn_predict_layers(num_nextn_predict_layers)
+
+
+@ModelBase.register("Glm4MoeForCausalLM", "Glm4vMoeForConditionalGeneration")
+class Glm4MoeModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.GLM4_MOE
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # GLM4_MOE has num_hidden_layers + 1 actual layers (including NextN layer)
+        self.block_count = self.hparams["num_hidden_layers"] + self.hparams.get("num_nextn_predict_layers", 0)
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    def set_vocab(self):
+        return self._set_vocab_glm()
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if (rope_dim := self.hparams.get("head_dim")) is None:
+            rope_dim = (
+                self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
+            )
+        self.gguf_writer.add_rope_dimension_count(
+            int(rope_dim * self.rope_parameters.get("partial_rotary_factor", 0.5))
+        )
+
+        # MoE parameters - Use only routed expert count (shared experts handled separately)
+        if (n_routed_experts := self.hparams.get("n_routed_experts")) is not None:
+            self.gguf_writer.add_expert_count(n_routed_experts)
+        if (moe_intermediate_size := self.hparams.get("moe_intermediate_size")) is not None:
+            self.gguf_writer.add_expert_feed_forward_length(moe_intermediate_size)
+        if (n_shared_experts := self.hparams.get("n_shared_experts")) is not None:
+            self.gguf_writer.add_expert_shared_count(n_shared_experts)
+        if (first_k_dense_replace := self.hparams.get("first_k_dense_replace")) is not None:
+            self.gguf_writer.add_leading_dense_block_count(first_k_dense_replace)
+
+        # Expert gating function (sigmoid for GLM4_MOE)
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SIGMOID)
+
+        # Routed scaling factor
+        if (routed_scaling_factor := self.hparams.get("routed_scaling_factor")) is not None:
+            self.gguf_writer.add_expert_weights_scale(routed_scaling_factor)
+
+        # Normalise topk probabilities
+        if (norm_topk_prob := self.hparams.get("norm_topk_prob")) is not None:
+            self.gguf_writer.add_expert_weights_norm(norm_topk_prob)
+
+        # NextN/MTP prediction layers
+        if (num_nextn_predict_layers := self.hparams.get("num_nextn_predict_layers")) is not None:
+            self.gguf_writer.add_nextn_predict_layers(num_nextn_predict_layers)
+
+    _experts: list[dict[str, Tensor]] | None = None
+
+    # note: unlike GLM4V non-MoE, we don't need to permute Q/K here since GLM4V_MOE uses Neox ordering already
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # Handle main token embedding (but not layer-specific NextN embeddings)
+        if name == "model.embed_tokens.weight" and ".layers." not in name:
+            yield from super().modify_tensors(data_torch, "token_embd.weight", bid)
+            return
+
+        # Handle routed experts
+        if name.find("mlp.experts") != -1:
+            n_experts = self.hparams["n_routed_experts"]
+            assert bid is not None
+
+            if self._experts is None:
+                self._experts = [{} for _ in range(self.block_count)]
+
+            self._experts[bid][name] = data_torch
+
+            if len(self._experts[bid]) >= n_experts * 3:
+                # merge the experts into a single 3d tensor
+                for w_name in ["down_proj", "gate_proj", "up_proj"]:
+                    datas: list[Tensor] = []
+
+                    for xid in range(n_experts):
+                        ename = f"model.layers.{bid}.mlp.experts.{xid}.{w_name}.weight"
+                        datas.append(self._experts[bid][ename])
+                        del self._experts[bid][ename]
+
+                    data_torch = torch.stack(datas, dim=0)
+
+                    merged_name = f"model.layers.{bid}.mlp.experts.{w_name}.weight"
+
+                    yield from super().modify_tensors(data_torch, merged_name, bid)
+                return
+            else:
+                return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def prepare_tensors(self):
+        super().prepare_tensors()
+        if self._experts is not None:
+            # flatten `list[dict[str, Tensor]]` into `list[str]`
+            experts = [k for d in self._experts for k in d.keys()]
+            if len(experts) > 0:
+                raise ValueError(f"Unprocessed experts: {experts}")
+
+
+@ModelBase.register("Glm4MoeLiteForCausalLM")
+class Glm4MoeLiteModel(DeepseekV2Model):
+    model_arch = gguf.MODEL_ARCH.DEEPSEEK2
+
+    def set_vocab(self):
+        return self._set_vocab_glm()
+
+
+@ModelBase.register("GlmMoeDsaForCausalLM")
+class GlmMoeDsaModel(DeepseekV2Model):
+    model_arch = gguf.MODEL_ARCH.GLM_DSA
+    skip_mtp = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        self.block_count = (
+            self.hparams["num_hidden_layers"]
+            + self.hparams.get("num_nextn_predict_layers", 0)
+        )
+        self.tensor_map = gguf.get_tensor_name_map(
+            self.model_arch,
+            self.block_count,
+        )
+
+        # Optional GLM-5.2 hybrid mode:
+        # replace all routed HF experts with packed expert banks
+        # copied raw from an existing GGUF donor.
+        import os
+
+        self._hybrid_expert_gguf_dir = os.environ.get(
+            "GLM_DSA_EXPERT_GGUF_DIR"
+        )
+        self._hybrid_expert_readers = []
+        self._hybrid_expert_tensors = None
+
+        if self._hybrid_expert_gguf_dir:
+            routed = [
+                name for name in self.model_tensors
+                if ".mlp.experts." in name
+            ]
+
+            if not routed:
+                raise ValueError(
+                    "GLM_DSA_EXPERT_GGUF_DIR is set but no "
+                    "HF routed-expert tensors were found"
+                )
+
+            weights = sum(
+                name.endswith(".weight")
+                for name in routed
+            )
+            scales = sum(
+                name.endswith("weight_scale_inv")
+                for name in routed
+            )
+
+            for name in routed:
+                del self.model_tensors[name]
+
+            logger.info(
+                "GLM hybrid: pruned %d routed HF entries "
+                "(weights=%d scale_inv=%d)",
+                len(routed),
+                weights,
+                scales,
+            )
+
+    def _load_hybrid_expert_donor(self):
+        if not self._hybrid_expert_gguf_dir:
+            return []
+
+        if self._hybrid_expert_tensors is not None:
+            return self._hybrid_expert_tensors
+
+        import glob
+        import os
+        import re
+
+        files = sorted(glob.glob(
+            os.path.join(
+                self._hybrid_expert_gguf_dir,
+                "*.gguf",
+            )
+        ))
+
+        if not files:
+            raise ValueError(
+                "no donor GGUF shards found under "
+                f"{self._hybrid_expert_gguf_dir}"
+            )
+
+        found = {}
+
+        rx = re.compile(
+            r"^blk\.(\d+)\."
+            r"ffn_(gate|up|down)_exps\.weight$"
+        )
+
+        for fn in files:
+            reader = gguf.GGUFReader(fn)
+            self._hybrid_expert_readers.append(reader)
+
+            for tensor in reader.tensors:
+                m = rx.fullmatch(tensor.name)
+                if not m:
+                    continue
+
+                if tensor.name in found:
+                    raise ValueError(
+                        f"duplicate donor tensor: {tensor.name}"
+                    )
+
+                # Verify that feeding this byte-layout shape back
+                # to GGUFWriter reproduces the donor logical shape.
+                decoded = gguf.quant_shape_from_byte_shape(
+                    tensor.data.shape,
+                    tensor.tensor_type,
+                )
+
+                # quant_shape_from_byte_shape() returns numpy-order
+                # dimensions; GGUFReader.shape is GGML-order.
+                a = tuple(int(x) for x in reversed(decoded))
+                b = tuple(int(x) for x in tensor.shape)
+
+                if a != b:
+                    raise ValueError(
+                        f"donor shape mismatch {tensor.name}: "
+                        f"decoded={a} logical={b}"
+                    )
+
+                found[tensor.name] = tensor
+
+        first_moe = int(
+            self.hparams.get("first_k_dense_replace", 0)
+        )
+        # Include normal transformer blocks plus GLM NextN/MTP blocks.
+        # GLM-5.2 has routed experts in the MTP block as well.
+        n_layers = int(self.block_count)
+
+        expected = {
+            f"blk.{layer}.ffn_{proj}_exps.weight"
+            for layer in range(first_moe, n_layers)
+            for proj in ("gate", "up", "down")
+        }
+
+        got = set(found)
+
+        missing = sorted(expected - got)
+        extra = sorted(got - expected)
+
+        if missing or extra:
+            raise ValueError(
+                "hybrid donor mismatch\n"
+                f"expected={len(expected)} got={len(got)}\n"
+                f"missing={missing[:30]}\n"
+                f"extra={extra[:30]}"
+            )
+
+        proj_order = {
+            "gate": 0,
+            "up": 1,
+            "down": 2,
+        }
+
+        def key(t):
+            m = rx.fullmatch(t.name)
+            assert m is not None
+            return (
+                int(m.group(1)),
+                proj_order[m.group(2)],
+            )
+
+        tensors = sorted(found.values(), key=key)
+
+        logger.info(
+            "GLM hybrid: validated %d raw routed expert banks "
+            "from %d donor shards",
+            len(tensors),
+            len(files),
+        )
+
+        self._hybrid_expert_tensors = tensors
+        return tensors
+
+    def prepare_tensors(self):
+        # Validate donor before spending time converting the FP8 core.
+        donor = self._load_hybrid_expert_donor()
+
+        # Normal converter handles every non-routed tensor.
+        # HF routed experts were removed from model_tensors in __init__.
+        super().prepare_tensors()
+
+        # Add the donor expert banks as their original GGUF quantized bytes.
+        for tensor in donor:
+            self.gguf_writer.add_tensor(
+                tensor.name,
+                tensor.data,
+                raw_shape=tensor.data.shape,
+                raw_dtype=tensor.tensor_type,
+            )
+
+        if donor:
+            logger.info(
+                "GLM hybrid: injected %d routed expert banks "
+                "byte-for-byte",
+                len(donor),
+            )
+
+    def set_vocab(self):
+        return self._set_vocab_glm()
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        rope_dim = self.hparams["qk_rope_head_dim"]
+        partial_rotary_factor = self.rope_parameters.get(
+            "partial_rotary_factor",
+            1.0,
+        )
+        self.gguf_writer.add_rope_dimension_count(
+            int(rope_dim * partial_rotary_factor)
+        )
+
+        # NextN/MTP prediction layers
+        if (
+            num_nextn_predict_layers :=
+            self.hparams.get("num_nextn_predict_layers")
+        ) is not None:
+            self.gguf_writer.add_nextn_predict_layers(
+                num_nextn_predict_layers
+            )
+
+        # DSA indexer parameters
+        self.gguf_writer.add_indexer_head_count(
+            self.hparams["index_n_heads"]
+        )
+        self.gguf_writer.add_indexer_key_length(
+            self.hparams["index_head_dim"]
+        )
+        self.gguf_writer.add_indexer_top_k(
+            self.hparams["index_topk"]
+        )
+
+        if (
+            indexer_types :=
+            self.hparams.get("indexer_types")
+        ) is not None:
+            indexer_types = [
+                t == "full" for t in indexer_types
+            ]
+            self.gguf_writer.add_indexer_types(
+                indexer_types
+            )
+
+
+@ModelBase.register("SolarOpenForCausalLM")
+class SolarOpenModel(Glm4MoeModel):
+    model_arch = gguf.MODEL_ARCH.GLM4_MOE
+
+    def set_vocab(self):
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        tokens, toktypes, tokpre = self.get_vocab_base()
+        self.gguf_writer.add_tokenizer_model("gpt2")
+        self.gguf_writer.add_tokenizer_pre(tokpre)
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_types(toktypes)
+        special_vocab._set_special_token("eos", tokenizer.get_added_vocab()["<|endoftext|>"])  # ty: ignore[unresolved-attribute]
+        special_vocab._set_special_token("eot", tokenizer.get_added_vocab()["<|endoftext|>"])  # ty: ignore[unresolved-attribute]
+        special_vocab._set_special_token("unk", tokenizer.get_added_vocab()["<unk>"])  # ty: ignore[unresolved-attribute]
+        special_vocab._set_special_token("bos", tokenizer.get_added_vocab()["<|startoftext|>"])  # ty: ignore[unresolved-attribute]
+        special_vocab.add_to_gguf(self.gguf_writer)

@@ -1,0 +1,609 @@
+{
+  "schema_version": 1,
+  "description": "Qwen Coder Next -> Qwen3.5-122B-A10B -> GLM-5.2 profiles for 3x RX 7900 XTX + 4x Radeon VII. Quantization is immutable model identity; cache residency is runtime state.",
+  "hardware": {
+    "aggregate_vram_gib": 136,
+    "devices": [
+      {
+        "id": "xtx0",
+        "class": "gfx1100",
+        "vram_gib": 24,
+        "preferred_backend": "vulkan",
+        "role": "fast_compute"
+      },
+      {
+        "id": "vega0",
+        "class": "gfx906",
+        "vram_gib": 16,
+        "preferred_backend": "hip_furnace",
+        "role": "kquant_bandwidth"
+      },
+      {
+        "id": "vega1",
+        "class": "gfx906",
+        "vram_gib": 16,
+        "preferred_backend": "hip_furnace",
+        "role": "kquant_bandwidth"
+      },
+      {
+        "id": "xtx1",
+        "class": "gfx1100",
+        "vram_gib": 24,
+        "preferred_backend": "vulkan",
+        "role": "fast_compute"
+      },
+      {
+        "id": "vega2",
+        "class": "gfx906",
+        "vram_gib": 16,
+        "preferred_backend": "hip_furnace",
+        "role": "kquant_bandwidth"
+      },
+      {
+        "id": "vega3",
+        "class": "gfx906",
+        "vram_gib": 16,
+        "preferred_backend": "hip_furnace",
+        "role": "kquant_bandwidth"
+      },
+      {
+        "id": "xtx2",
+        "class": "gfx1100",
+        "vram_gib": 24,
+        "preferred_backend": "vulkan",
+        "role": "fast_compute"
+      }
+    ],
+    "notes": [
+      "Map logical ids to actual --list-devices names on each node; do not assume Vulkan/HIP enumeration order.",
+      "XTX Vulkan is an initial decode hypothesis only. Benchmark current mixall Vulkan and HIP on the exact tensors/batches before freezing placement.",
+      "gfx906 stages may claim furnace=true only after scripts/check-furnace-gfx906.py passes."
+    ]
+  },
+  "stages": {
+    "coder": {
+      "model_family": "qwen3-coder-next",
+      "layers": 48,
+      "hidden_size": 2048,
+      "max_physical_lanes": 32,
+      "native_context_tokens": 262144,
+      "shared_prefix_target_tokens": 32768,
+      "saturated_logical_context_target_tokens": 131072,
+      "kv": {
+        "allocation": "paged_dynamic",
+        "shared_prefix": "q8_0",
+        "private_pages": "q4_0",
+        "cow_prefix_required_for_target": true,
+        "fallback_without_cow": "canonical_context_rebuild"
+      },
+      "jlens": {
+        "fit_checkpoint": "bf16_or_fp16_reference",
+        "source_layers": [
+          8,
+          12,
+          16,
+          20,
+          24,
+          28,
+          32,
+          36,
+          40,
+          43,
+          45,
+          47
+        ],
+        "calibration_sequences": 1000,
+        "calibration_tokens": 128,
+        "runtime_sampling": {
+          "first_decode_tokens": 16,
+          "stride": 4,
+          "event_window": 16
+        }
+      },
+      "placement": [
+        {
+          "device": "xtx0",
+          "layers": [
+            0,
+            7
+          ],
+          "quant": "q8_0",
+          "furnace": false
+        },
+        {
+          "device": "vega0",
+          "layers": [
+            8,
+            13
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "vega1",
+          "layers": [
+            14,
+            19
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "xtx1",
+          "layers": [
+            20,
+            27
+          ],
+          "quant": "q8_0",
+          "furnace": false
+        },
+        {
+          "device": "vega2",
+          "layers": [
+            28,
+            33
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "vega3",
+          "layers": [
+            34,
+            39
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "xtx2",
+          "layers": [
+            40,
+            47
+          ],
+          "quant": "q8_0",
+          "furnace": false
+        }
+      ],
+      "quantization": {
+        "base": "q6_k",
+        "token_embedding": "q8_0",
+        "output": "q8_0",
+        "policy": "XTX-owned transformer blocks q8_0; Vega-owned transformer blocks q6_k; norms/tiny tensors follow llama.cpp safe defaults.",
+        "benchmark_gate": "If q8_0 is not on the gfx1100 speed/quality/byte Pareto frontier at actual decode batch, regenerate XTX blocks using the measured winner."
+      },
+      "expert_tier": {
+        "mode": "full_resident_if_affordable_else_hot_medium",
+        "hot_slots": "auto_per_owner_device",
+        "tmax": 64,
+        "adapt": true,
+        "predict": true,
+        "ram_pool_gib": 24,
+        "prefetch_pool_gib": 16,
+        "vram_reserve_mib": {
+          "gfx1100": 3072,
+          "gfx906": 2048
+        },
+        "rule": "Experts never execute on a non-owner GPU; hot/medium/cold changes residency, never quant type."
+      },
+      "runtime": {
+        "split_mode": "layer",
+        "tensor_split_units": [
+          8,
+          6,
+          6,
+          8,
+          6,
+          6,
+          9
+        ],
+        "tensor_split_note": "49 GPU positions = 48 repeating blocks + output; last XTX owns 8 blocks plus output.",
+        "requires_cpu_moe": true,
+        "expert_env": {
+          "LLAMA_EXPERT_ADAPT": "1",
+          "LLAMA_EXPERT_PREDICT": "1",
+          "LLAMA_EXPERT_TMAX": "64",
+          "LLAMA_EXPERT_RAMPOOL": "8",
+          "LLAMA_EXPERT_PREFETCH_GB": "4",
+          "LLAMA_EXPERT_PREFETCH_THREADS": "4",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB": "2048",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_0": "3072",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_1": "2048",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_2": "2048",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_3": "3072",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_4": "2048",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_5": "2048",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_6": "3072"
+        },
+        "prompt_cache": {
+          "cache_ram_mib": 32768,
+          "cache_idle_slots": true,
+          "cache_reuse_tokens": 256,
+          "ctx_checkpoints": 32,
+          "checkpoint_min_step": 8192
+        }
+      },
+      "current_runtime_baseline": {
+        "parallel": 32,
+        "ctx_size_total": 4194304,
+        "ctx_per_slot": 131072,
+        "cache_type_k": "q4_0",
+        "cache_type_v": "q4_0",
+        "cache_ram_mib": 32768,
+        "ctx_checkpoints": 32,
+        "checkpoint_min_step": 8192,
+        "note": "Works with current unified KV geometry: -c is the total pool, so 4,194,304 / 32 = 131,072 per slot. The exact 32K prefix is restored from the host prompt cache but still occupies a private GPU cache copy per slot until paged CoW exists."
+      },
+      "future_dynamic_context": {
+        "target": "paged_cow_hybrid_state",
+        "admission": "shared_prefix + sum(private_pages) under a global byte budget",
+        "per_lane_cap": 262144,
+        "behavior": "At 32 saturated lanes target ~128K logical each; as lanes retire, remaining lanes can grow toward native 256K without a model restart."
+      }
+    },
+    "qwen35_122a10b": {
+      "model_family": "qwen3.5-122b-a10b",
+      "layers": 48,
+      "hidden_size": 3072,
+      "max_physical_lanes": 4,
+      "max_group_members": 8,
+      "native_context_tokens": 262144,
+      "extended_context_candidate_tokens": 1010000,
+      "shared_prefix_target_tokens": 32768,
+      "context_policy": "Use target-model tokenizer and dynamic pages. Consolidated groups may exceed native context only after long-context validation on the chosen checkpoint/rope configuration; otherwise compact symmetrically.",
+      "kv": {
+        "allocation": "paged_dynamic",
+        "shared_prefix": "q8_0",
+        "private_pages": "q8_0",
+        "cow_prefix_required_for_target": true,
+        "cross_model_transfer": "auto_fallback_rebuild",
+        "why": "At four physical lanes the conventional attention KV slope is small enough to keep Stage 1 quality-biased; use Q8 KV by default and fall back to Q4 only if measured state/scratch pressure demands it."
+      },
+      "jlens": {
+        "fit_checkpoint": "bf16_or_fp16_reference",
+        "source_layers": [
+          8,
+          12,
+          16,
+          20,
+          24,
+          28,
+          32,
+          36,
+          40,
+          43,
+          45,
+          47
+        ],
+        "calibration_sequences": 1000,
+        "calibration_tokens": 128,
+        "runtime_sampling": {
+          "first_decode_tokens": 16,
+          "stride": 2,
+          "event_window": 24
+        }
+      },
+      "placement": [
+        {
+          "device": "xtx0",
+          "layers": [
+            0,
+            7
+          ],
+          "quant": "q6_k_core_q8",
+          "furnace": false
+        },
+        {
+          "device": "vega0",
+          "layers": [
+            8,
+            13
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "vega1",
+          "layers": [
+            14,
+            19
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "xtx1",
+          "layers": [
+            20,
+            27
+          ],
+          "quant": "q6_k_core_q8",
+          "furnace": false
+        },
+        {
+          "device": "vega2",
+          "layers": [
+            28,
+            33
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "vega3",
+          "layers": [
+            34,
+            39
+          ],
+          "quant": "q6_k",
+          "furnace": true
+        },
+        {
+          "device": "xtx2",
+          "layers": [
+            40,
+            47
+          ],
+          "quant": "q6_k_core_q8",
+          "furnace": false
+        }
+      ],
+      "quantization": {
+        "base": "q6_k",
+        "token_embedding": "q8_0",
+        "output": "q8_0",
+        "routed_experts": "q6_k_on_all_devices",
+        "xtx_non_expert_core": "q8_0",
+        "vega_non_expert_core": "q6_k",
+        "why": "Q6_K is the high-quality near-lossless ~108GB-class public operating point and leaves context headroom. Q8-ing all XTX expert banks would consume too much of the 136GB pool at four long contexts; only the always-active XTX core is promoted."
+      },
+      "expert_tier": {
+        "mode": "prefer_full_resident",
+        "hot_slots": "auto_per_owner_device",
+        "tmax": 32,
+        "adapt": true,
+        "predict": true,
+        "ram_pool_gib": 16,
+        "prefetch_pool_gib": 8,
+        "vram_reserve_mib": {
+          "gfx1100": 4096,
+          "gfx906": 3072
+        },
+        "rule": "Stage 1 is quality-biased; do not introduce Q5 merely as a warm tier. Medium cache is a residency tier, not a precision tier."
+      },
+      "runtime": {
+        "split_mode": "layer",
+        "tensor_split_units": [
+          8,
+          6,
+          6,
+          8,
+          6,
+          6,
+          9
+        ],
+        "tensor_split_note": "49 GPU positions = 48 repeating blocks + output.",
+        "requires_cpu_moe": true,
+        "expert_env": {
+          "LLAMA_EXPERT_ADAPT": "1",
+          "LLAMA_EXPERT_PREDICT": "1",
+          "LLAMA_EXPERT_TMAX": "32",
+          "LLAMA_EXPERT_RAMPOOL": "8",
+          "LLAMA_EXPERT_PREFETCH_GB": "4",
+          "LLAMA_EXPERT_PREFETCH_THREADS": "4",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB": "3072",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_0": "4096",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_1": "3072",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_2": "3072",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_3": "4096",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_4": "3072",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_5": "3072",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_6": "4096"
+        },
+        "prompt_cache": {
+          "cache_ram_mib": 24576,
+          "cache_idle_slots": true,
+          "cache_reuse_tokens": 256,
+          "ctx_checkpoints": 32,
+          "checkpoint_min_step": 8192
+        }
+      },
+      "current_runtime_baseline": {
+        "parallel": 4,
+        "ctx_size_total": 1048576,
+        "ctx_per_slot": 262144,
+        "cache_type_k": "q8_0",
+        "cache_type_v": "q8_0",
+        "cache_ram_mib": 24576,
+        "ctx_checkpoints": 32,
+        "checkpoint_min_step": 8192,
+        "note": "Four native-256K slots. Consolidated histories are compacted client-side only when they cannot fit the target tokenizer/context budget."
+      }
+    },
+    "glm52": {
+      "model_family": "glm-5.2",
+      "layers": 78,
+      "hidden_size": 6144,
+      "max_physical_lanes": 1,
+      "max_group_members": 1,
+      "validated_context_target_tokens": 262144,
+      "shared_prefix_target_tokens": 32768,
+      "context_policy": "One selected Stage-1 row per logical advisor job; the single physical GLM lane consumes all planned advisor rows sequentially while GLM remains loaded. Load as much canonical row context as admission allows, then return each advisory result to its originating Stage-1 row.",
+      "kv": {
+        "allocation": "single_lane_dynamic",
+        "cross_model_transfer": "auto_fallback_rebuild"
+      },
+      "jlens": {
+        "fit_checkpoint": "bf16_reference",
+        "source_layers": [
+          20,
+          26,
+          32,
+          38,
+          44,
+          50,
+          56,
+          62,
+          68,
+          72,
+          75,
+          77
+        ],
+        "calibration_sequences": 1000,
+        "calibration_tokens": 128,
+        "runtime_sampling": {
+          "first_decode_tokens": 32,
+          "stride": 2,
+          "event_window": 32
+        }
+      },
+      "placement": [
+        {
+          "device": "xtx0",
+          "layers": [
+            0,
+            13
+          ],
+          "furnace": false
+        },
+        {
+          "device": "vega0",
+          "layers": [
+            14,
+            22
+          ],
+          "furnace": "q4_2d_only"
+        },
+        {
+          "device": "vega1",
+          "layers": [
+            23,
+            31
+          ],
+          "furnace": "q4_2d_only"
+        },
+        {
+          "device": "xtx1",
+          "layers": [
+            32,
+            45
+          ],
+          "furnace": false
+        },
+        {
+          "device": "vega2",
+          "layers": [
+            46,
+            54
+          ],
+          "furnace": "q4_2d_only"
+        },
+        {
+          "device": "vega3",
+          "layers": [
+            55,
+            63
+          ],
+          "furnace": "q4_2d_only"
+        },
+        {
+          "device": "xtx2",
+          "layers": [
+            64,
+            77
+          ],
+          "furnace": false
+        }
+      ],
+      "quantization": {
+        "recipe": "glm52_q2_k_xl_memory_feasible",
+        "expected_size_gib": 227,
+        "routed_experts": "q2_k_except_13_imatrix_coldest_layers_iq2_xxs",
+        "non_expert_core": "q4_k",
+        "notes": [
+          "This is the full-model memory-feasible quality/throughput compromise for ~136GB VRAM + ~160GB host RAM; Q3_K_M is ~296GiB and leaves effectively no system headroom.",
+          "Furnace's documented three-plane repack is Q4_K/Q5_K/Q6_K, not Q2_K; therefore Stage-2 routed experts do NOT claim the Furnace repack fast path.",
+          "A future alternate-precision expert-sidecar cache can keep selected hot experts as gfx906 Q4_K/Q6_K and XTX-native high-quality copies while retaining a Q2_K canonical cold model. That feature is intentionally marked unsupported until implemented."
+        ],
+        "hardware_fit_alternatives": {
+          "full_glm52_q2_k_xl": {
+            "size_gib": 226.9,
+            "identity": "full GLM-5.2",
+            "quality": "quality floor; published matched PPL is materially worse than Q3_K_M",
+            "placement": "~136 GiB GPU hot/medium + remaining cold expert pages in host RAM/mmap; Q2 routed experts do not get Furnace three-plane repack"
+          },
+          "reap504_q2_k_xl": {
+            "identity": "pruned GLM-5.2 family (keep-168 experts/layer + Router-KD), not bit/behavior-identical to full GLM-5.2",
+            "published_card_size_warning": "card table says ~111 GB but repository also labels the five-shard Q2 set as ~211 GB; verify shard sum before planning residency",
+            "tradeoff": "smaller expert bank but published report notes higher looping without a light repetition-penalty guardrail",
+            "jlens": "must fit a separate lens to this exact pruned checkpoint"
+          }
+        }
+      },
+      "expert_tier": {
+        "mode": "gpu_hot_medium_plus_host_cold",
+        "hot_slots": "auto_per_owner_device",
+        "tmax": 8,
+        "adapt": true,
+        "predict": true,
+        "ram_pool_gib": 32,
+        "prefetch_pool_gib": 16,
+        "vram_reserve_mib": {
+          "gfx1100": 6144,
+          "gfx906": 4096
+        },
+        "alternate_precision_sidecar": false
+      },
+      "runtime": {
+        "split_mode": "layer",
+        "tensor_split_units": [
+          14,
+          9,
+          9,
+          14,
+          9,
+          9,
+          15
+        ],
+        "tensor_split_note": "79 GPU positions = 78 repeating blocks + output; last XTX owns 14 blocks plus output.",
+        "requires_cpu_moe": true,
+        "expert_env": {
+          "LLAMA_EXPERT_ADAPT": "1",
+          "LLAMA_EXPERT_PREDICT": "1",
+          "LLAMA_EXPERT_TMAX": "8",
+          "LLAMA_EXPERT_RAMPOOL": "16",
+          "LLAMA_EXPERT_PREFETCH_GB": "8",
+          "LLAMA_EXPERT_PREFETCH_THREADS": "4",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB": "4096",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_0": "6144",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_1": "4096",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_2": "4096",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_3": "6144",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_4": "4096",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_5": "4096",
+          "LLAMA_EXPERT_VRAM_RESERVE_MB_6": "6144"
+        },
+        "prompt_cache": {
+          "cache_ram_mib": 8192,
+          "cache_idle_slots": true,
+          "cache_reuse_tokens": 256,
+          "ctx_checkpoints": 16,
+          "checkpoint_min_step": 16384
+        }
+      },
+      "native_context_tokens": 1048576,
+      "optional_context_tokens": 1048576,
+      "current_runtime_baseline": {
+        "parallel": 1,
+        "ctx_size_total": 262144,
+        "ctx_per_slot": 262144,
+        "cache_type_k": "q8_0",
+        "cache_type_v": "q8_0",
+        "cache_ram_mib": 8192,
+        "ctx_checkpoints": 16,
+        "checkpoint_min_step": 16384,
+        "note": "The advisor baseline accepts one complete native Stage-1 row without changing its logical context budget. Increase toward GLM 1M only after hot/medium expert residency and DSA cache memory are measured."
+      }
+    }
+  }
+}

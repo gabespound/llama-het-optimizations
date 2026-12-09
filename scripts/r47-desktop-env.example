@@ -1,0 +1,33 @@
+# R4.7 base: changes scheduling/static-placement semantics but consumes no
+# extra RAM/foreign VRAM unless the budgets below are explicitly non-zero.
+LLAMA_R47=1
+LLAMA_EXPERT_RESIDENT=strict
+LLAMA_RESIDENT_MLOCK=1
+LLAMA_EXPERT_PREAD=0
+LLAMA_EXPERT_R460_UNIQUE_SENTINELS=1
+LLAMA_EXPERT_GPU_COLD_MAX_TOKENS=16
+GGML_VK_AMD_MMID_128X32=0
+
+# Required for all automatic quant/remote decisions. Generate with:
+#   scripts/q38-kernel-atlas.sh
+# then point this at the generated q38-kernel-atlas.csv.
+LLAMA_GEN1_KERNEL_ATLAS=/home/gabe/q38-debug/REPLACE/q38-kernel-atlas.csv
+
+# CPU execution packs. Start at zero, benchmark 1024/2048/3072 MB after atlas.
+LLAMA_R47_CPU_FAST_MB=0
+LLAMA_R47_CPU_FAST_RESERVE_MB=1024
+LLAMA_R47_CPU_FAST_MIN_SPEEDUP=1.10
+LLAMA_R47_MAX_NRMSE=0.08
+
+# Foreign-layer VRAM is deliberately opt-in. On the observed desktop ordering
+# device 0 was Vulkan0 (9070 XT) and device 1 CUDA0 (3080), but verify startup
+# logs every build. Sweep 0.05/0.10/0.15/0.20; never assume 0.15 is optimal.
+LLAMA_R47_REMOTE_FRACTION_0=0
+LLAMA_R47_REMOTE_FRACTION_1=0
+LLAMA_R47_REMOTE_REQUIRE_ATLAS=1
+LLAMA_R47_REMOTE_MIN_SAVING_US=0.5
+LLAMA_R47_REMOTE_DP_QUANTUM_MB=1
+
+# Normal profiling must remain unsynchronized. The extended CSV records
+# async_producer, async_wait_mask and backend_id for validate-r47-runtime.py.
+GGML_HET_PROFILE_SYNC=0

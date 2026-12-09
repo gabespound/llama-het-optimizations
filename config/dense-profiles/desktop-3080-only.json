@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "model_key": "dense-desktop-3080-only",
+  "hardware": {"devices": [
+    {"name": "NVIDIA GeForce RTX 3080", "preferred_backend": "cuda", "class": "sm86", "vram_gib": 10}
+  ]},
+  "n_gpu_layers": "all",
+  "ctx_size": 32768,
+  "ubatch_size": 1024,
+  "tensor_split": [10],
+  "max_layer_transitions": 0,
+  "score_tg_weight": 0.80,
+  "threads": 8,
+  "threads_batch": 8
+}

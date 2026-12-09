@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "note": "Copy to a host-local matrix, fill model paths, and use per-combination profiles with runtime.extra_args/extra_args --device ordering. The runner skips missing models and already-measured host/model signatures unless --force is used.",
+  "jobs": [
+    {
+      "name": "desktop-9070xt-3080-avx512-dense",
+      "enabled": false,
+      "model": "/home/gabe/models/source/DENSE-MODEL.gguf",
+      "profile": "config/dense-profiles/desktop-9070xt-3080.json",
+      "n_predict": 128
+    },
+    {
+      "name": "desktop-9070xt-only-avx512-dense",
+      "enabled": false,
+      "model": "/home/gabe/models/source/DENSE-MODEL.gguf",
+      "profile": "config/dense-profiles/desktop-9070xt-only.json",
+      "n_predict": 128
+    },
+    {
+      "name": "desktop-3080-only-avx512-dense",
+      "enabled": false,
+      "model": "/home/gabe/models/source/DENSE-MODEL.gguf",
+      "profile": "config/dense-profiles/desktop-3080-only.json",
+      "n_predict": 128
+    },
+    {
+      "name": "cluster-4vega-3xtx-5070ti-5965wx-dense",
+      "enabled": false,
+      "model": "/home/gabe/models/source/DENSE-MODEL.gguf",
+      "profile": "config/dense-profiles/cluster-4vega-3xtx-5070ti.json",
+      "n_predict": 128
+    },
+    {
+      "name": "cluster-3xtx-5070ti-5965wx-dense",
+      "enabled": false,
+      "model": "/home/gabe/models/source/DENSE-MODEL.gguf",
+      "profile": "config/dense-profiles/cluster-3xtx-5070ti.json",
+      "n_predict": 128
+    },
+    {
+      "name": "cluster-3xtx-5965wx-dense",
+      "enabled": false,
+      "model": "/home/gabe/models/source/DENSE-MODEL.gguf",
+      "profile": "config/dense-profiles/cluster-3xtx.json",
+      "n_predict": 128
+    }
+  ]
+}

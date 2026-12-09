@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "profile_name": "desktop-qwen36-35b-a3b",
+  "model_family": "qwen3.6-35b-a3b",
+  "description": "Desktop profile: 9070 XT 16G + RTX 3080 10G + 64G RAM + AVX-512. Target ~22-23 GB quant.",
+  "hardware": {
+    "host_class": "desktop",
+    "cpu": {
+      "model": "12th Gen Intel(R) Core(TM) i7-12700KF",
+      "physical_cores": 8,
+      "logical_threads": 16,
+      "numa_nodes": 1,
+      "isa": "AVX512F/BW/DQ/VL + AVX512-VNNI + AVX-VNNI + VBMI/VBMI2 + BF16 + FP16 + FMA + BMI2",
+      "required_flags": [
+        "avx2",
+        "avx512f",
+        "avx512bw",
+        "avx512dq",
+        "avx512vl",
+        "avx512_vnni",
+        "avx512_bf16",
+        "fma",
+        "f16c",
+        "bmi2"
+      ],
+      "optional_flags": [
+        "avx512vbmi",
+        "avx512_vbmi2",
+        "avx512_fp16",
+        "avx512ifma",
+        "avx512_bitalg",
+        "avx512_vpopcntdq",
+        "avx512_vp2intersect"
+      ],
+      "native_build_required": true
+    },
+    "ram_gib": 62,
+    "devices": [
+      {
+        "id": "amd-9070xt",
+        "name": "Radeon RX 9070 XT",
+        "class": "rdna4",
+        "vram_gib": 16,
+        "preferred_backend": "vulkan",
+        "role": "primary_decode_owner",
+        "pci_bdf": "0000:06:00.0",
+        "pci_id": "1002:7550",
+        "backend_required": "vulkan",
+        "backend_forbidden_for_primary": "cuda"
+      },
+      {
+        "id": "nvidia-3080",
+        "name": "RTX 3080",
+        "class": "cuda_sm86",
+        "vram_gib": 10,
+        "preferred_backend": "cuda",
+        "role": "cuda_decode_owner_expert_cache",
+        "pci_bdf": "0000:01:00.0",
+        "pci_id": "10de:2206",
+        "compute_capability": "8.6",
+        "backend_required": "cuda",
+        "vulkan_duplicate_must_not_be_selected": true
+      }
+    ],
+    "installed_ram_class_gib": 64,
+    "ram_headroom_gib": 8
+  },
+  "quantization": {
+    "target_size_gib": "22-23",
+    "base": "q4_k_m",
+    "token_embedding": "q8_0",
+    "output": "q8_0",
+    "shared_layers": "q6_k",
+    "routed_experts": "q4_k",
+    "policy": "Small MoE model fits almost entirely on GPUs. Use conservative quant on shared layers; experts can be lower precision because hot cache covers active set."
+  },
+  "expert_tier": {
+    "mode": "decode_gpu_heavy_prefill_cpu_moe",
+    "hot_slots": "auto_per_owner_device",
+    "tmax": [
+      8,
+      16,
+      32
+    ],
+    "tmax_note": "Start decode at 8; sweep 16 and 32. Small model benefits from tight hot set.",
+    "adapt": true,
+    "predict": true,
+    "ram_pool_gib": 8,
+    "vram_reserve_mib": {
+      "amd-9070xt": 4096,
+      "nvidia-3080": 2048
+    },
+    "decode_policy": "Almost entirely GPU during decode. 9070 XT = primary/larger owner. 3080 = CUDA owner/cache. Avoid CPU decode unless benchmark proves otherwise.",
+    "prefill_policy": "CPU/AVX-512 may handle most/all routed experts during large prefill. Test CPU-MoE prefill sweep: all, 32, 24, 16, 8, 0."
+  },
+  "runtime": {
+    "split_mode": "layer",
+    "starting_placement": "16:10",
+    "starting_placement_note": "16:10-style starting placement as benchmark baseline, NOT permanent truth. Autotune actual split based on PP/TG.",
+    "prefill_ubatch_sweep": [
+      1024,
+      1536,
+      2048,
+      2560
+    ],
+    "cpu_moe_prefill_sweep": [
+      "all",
+      32,
+      24,
+      16,
+      8,
+      0
+    ],
+    "expert_env": {
+      "LLAMA_EXPERT_ADAPT": "1",
+      "LLAMA_EXPERT_PREDICT": "1",
+      "LLAMA_EXPERT_TMAX": "16",
+      "LLAMA_EXPERT_RAMPOOL": "8",
+      "LLAMA_EXPERT_VRAM_RESERVE_MB": "3072",
+      "LLAMA_EXPERT_VRAM_RESERVE_MB_0": "4096",
+      "LLAMA_EXPERT_VRAM_RESERVE_MB_1": "2048"
+    }
+  },
+  "topology": {
+    "preferred": "replica_or_small_group",
+    "note": "For small A3B model, benchmark independent single-GPU replicas vs small multi-GPU groups vs whole-node split. Previous XTX results favored independent A3B replicas."
+  },
+  "build_requirements": {
+    "script": "scripts/build-desktop-native.sh",
+    "must_expose": [
+      "AMD Radeon RX 9070 XT through Vulkan",
+      "NVIDIA GeForce RTX 3080 through CUDA"
+    ],
+    "must_not_accept": [
+      "RTX 3080 only through Vulkan"
+    ],
+    "cpu_native": true
+  }
+}

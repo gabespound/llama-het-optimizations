@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "branch_policy": "one_source_branch_multiple_native_builds_and_runtime_profiles",
+  "desktop": {
+    "name": "desktop-9070xt-3080-avx512",
+    "cpu": {
+      "model": "i7-12700KF",
+      "native_avx512": true,
+      "ram_gib_detected": 62
+    },
+    "physical_devices": [
+      {
+        "id": "desktop-amd-9070xt",
+        "pci_bdf": "0000:06:00.0",
+        "pci_id": "1002:7550",
+        "vram_mib": 16304,
+        "selected_backend": "vulkan",
+        "role_options": [
+          "weight_owner",
+          "expert_owner",
+          "attention_state_owner"
+        ]
+      },
+      {
+        "id": "desktop-nvidia-3080",
+        "pci_bdf": "0000:01:00.0",
+        "pci_id": "10de:2206",
+        "vram_mib": 10240,
+        "selected_backend": "cuda",
+        "cuda_arch": "sm_86",
+        "role_options": [
+          "weight_owner",
+          "expert_cache",
+          "attention_state_owner"
+        ]
+      }
+    ],
+    "supported_models": [
+      "qwen36_35b_a3b",
+      "qwen3_coder_next",
+      "qwen35_122b_a10b",
+      "deepseek_v4_flash"
+    ],
+    "modes": {
+      "mixed_weights": {
+        "implemented": true,
+        "description": "9070 XT Vulkan + RTX 3080 CUDA + AVX-512/RAM backing"
+      },
+      "paged_shared_kv": {
+        "implemented": false,
+        "description": "true one-copy shared prefix/COW and independent state placement is a separate runtime feature; profiles must not claim it yet"
+      }
+    }
+  },
+  "cluster": {
+    "name": "cluster-4vega-3xtx-5070ti",
+    "physical_expectation": {
+      "vega20_count": 4,
+      "vega20_vram_gib_each": 16,
+      "vega20_arch": "gfx906",
+      "rx7900xtx_count": 3,
+      "rx7900xtx_vram_gib_each": 24,
+      "rx7900xtx_arch": "gfx1100",
+      "nvidia_count": 1,
+      "nvidia_model": "RTX 5070 Ti",
+      "nvidia_backend": "cuda"
+    },
+    "supported_models": [
+      "qwen36_35b_a3b",
+      "qwen3_coder_next",
+      "qwen35_122b_a10b",
+      "deepseek_v4_flash",
+      "glm52"
+    ],
+    "modes": {
+      "weight_balanced": {
+        "implemented": true,
+        "description": "all physical GPUs may own layers/experts; full-resident mode preferred when model+state+scratch fit",
+        "vega_role": "weight/layer owner using validated gfx906 quant kernels"
+      },
+      "vega_kv": {
+        "implemented": false,
+        "description": "reserve selected Vega VII HBM primarily for attention KV/recurrent state and optionally attention sidecars",
+        "requires": [
+          "true_paged_shared_state",
+          "independent_state_placement",
+          "attention_state_compute_affinity"
+        ],
+        "vega_role": "KV/recurrent-state tier; weight ownership optional"
+      },
+      "vega_lanes": {
+        "implemented": true,
+        "description": "selected Vegas run independent model replicas/lanes when that is faster than a giant split",
+        "vega_role": "independent serving lanes/replicas"
+      },
+      "hybrid_vega_kv_and_lanes": {
+        "implemented": false,
+        "description": "some Vegas reserve state pools while others run independent lanes; depends on independent state placement"
+      }
+    },
+    "furnace": {
+      "required_for_claimed_gfx906_acceleration": true,
+      "checker": "scripts/check-furnace-gfx906.py",
+      "fail_closed": true,
+      "supported_quant_scope": "only formats/shapes actually recognized by checker and benchmarked; never infer from profile labels"
+    }
+  },
+  "h200": {
+    "policy": "same model artifact/metadata formats where possible; serving backend decision remains benchmark-driven",
+    "llama_mixall_ready_for_artifact_pipeline": true,
+    "serving_unification_not_claimed": true
+  }
+}

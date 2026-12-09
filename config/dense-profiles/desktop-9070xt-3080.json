@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "model_key": "dense-desktop-9070xt-3080",
+  "hardware": {
+    "devices": [
+      {"name": "Radeon RX 9070 XT", "preferred_backend": "vulkan", "class": "gfx1201", "vram_gib": 16},
+      {"name": "NVIDIA GeForce RTX 3080", "preferred_backend": "cuda", "class": "sm86", "vram_gib": 10}
+    ]
+  },
+  "n_gpu_layers": "all",
+  "ctx_size": 32768,
+  "ubatch_size": 1024,
+  "tensor_split": [16, 10],
+  "cuda_island_fractions": [0.10, 0.20, 0.30, 0.40, 0.50],
+  "max_layer_transitions": 3,
+  "score_tg_weight": 0.80,
+  "threads": 8,
+  "threads_batch": 8
+}

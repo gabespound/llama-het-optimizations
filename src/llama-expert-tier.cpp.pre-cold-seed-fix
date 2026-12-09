@@ -1,0 +1,3249 @@
+#include "llama-expert-tier.h"
+
+#include "llama-impl.h"
+#include "llama-model.h"
+
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include "llama-expert-stager.h"
+
+#include "../common/numa-affinity.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cfloat>
+#include <cinttypes>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#else
+#define NOMINMAX
+#include <malloc.h>
+#include <intrin.h>
+#include <windows.h>
+#include <BaseTsd.h> // SSIZE_T
+typedef SSIZE_T ssize_t; // POSIX type not provided on Windows
+#endif
+
+// expert tiering hooks live in the CPU backend (ggml-cpu.c). Under
+// GGML_BACKEND_DL the backend is a runtime-loaded .so, so libllama cannot
+// link the setters directly; resolve them once from the backend registry
+// (same pattern as llama-context.cpp for ggml_backend_cpu_set_threadpool).
+typedef void (*moe_predict_hook_fn)(const ggml_tensor *, const ggml_tensor *);
+typedef const char * (*moe_addr_hook_fn)(const void *, int64_t, const char *);
+
+typedef void (*moe_set_predict_fn)(moe_predict_hook_fn);
+typedef void (*moe_set_addr_fn)(moe_addr_hook_fn);
+typedef void (*moe_set_route_fn)(FILE *, int);
+typedef uint64_t (*moe_timer_fn)(void);
+
+static moe_set_predict_fn g_fn_predict = NULL;
+static moe_set_addr_fn    g_fn_probe   = NULL;
+static moe_set_addr_fn    g_fn_fetch   = NULL;
+static moe_set_route_fn   g_fn_route   = NULL;
+static moe_timer_fn       g_fn_timer   = NULL;
+
+static void tier_resolve_moe_hooks(void) {
+    if (g_fn_predict) {
+        return;
+    }
+    ggml_backend_t backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!backend_cpu) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend_cpu);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) {
+        return;
+    }
+    g_fn_predict = (moe_set_predict_fn) ggml_backend_reg_get_proc_address(reg, "ggml_set_moe_predict_hook");
+    g_fn_probe   = (moe_set_addr_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_set_moe_probe_hook");
+    g_fn_fetch   = (moe_set_addr_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_set_moe_fetch_hook");
+    g_fn_route   = (moe_set_route_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_set_route_trace");
+    g_fn_timer   = (moe_timer_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_moe_cold_timer_us");
+}
+
+#define MOE_PREDICT_HOOK(fn)   do { if (g_fn_predict) g_fn_predict((fn)); } while (0)
+#define MOE_PROBE_HOOK(fn)     do { if (g_fn_probe)   g_fn_probe((fn));   } while (0)
+#define MOE_FETCH_HOOK(fn)     do { if (g_fn_fetch)   g_fn_fetch((fn));   } while (0)
+#define MOE_ROUTE_HOOK(f, n)   do { if (g_fn_route)   g_fn_route((f), (n)); } while (0)
+#define MOE_TIMER_HOOK()       (g_fn_timer ? g_fn_timer() : 0)
+
+// portable atomic access to single i32s inside plain buffers (lut_host must
+// stay a plain i32 vector: it is uploaded wholesale into the GPU lut tensor)
+static inline int32_t tier_atomic_load_i32(const int32_t * p) {
+#if defined(_MSC_VER)
+    return _InterlockedExchangeAdd((volatile long *) p, 0);
+#else
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void tier_atomic_store_i32(int32_t * p, int32_t v) {
+#if defined(_MSC_VER)
+    _InterlockedExchange((volatile long *) p, (long) v);
+#else
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+// tier status must print at default verbosity; libllama INFO requires -v
+#define TIER_LOG(...) fprintf(stderr, __VA_ARGS__)
+
+// Forward declarations for NUMA and staging (defined later in file)
+extern "C" {
+#include "../common/numa-affinity.h"
+}
+
+// NUMA globals (defined later, used by tier_numa_alloc and tier_get_layer_numa_node)
+static llama_cpu_topology g_numa_topo = {};
+static bool g_numa_initialized = false;
+static int g_numa_policy = LLAMA_CPU_POLICY_NUMA_LOCAL;
+
+// page hints on mmap'd source weights: drop = free the file-backed pages of a
+// GPU-resident expert (bytes refault from the model file on next touch).
+// never call on malloc'd buffers - DONTNEED would zero anonymous pages.
+static void tier_madvise(const void * p, size_t len, bool drop) {
+#if !defined(_WIN32)
+    static const long page = sysconf(_SC_PAGESIZE);
+    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) (page - 1);
+    const uintptr_t b = ((uintptr_t) p + len + page - 1) & ~(uintptr_t) (page - 1);
+    if (b > a) {
+        madvise((void *) a, b - a, drop ? MADV_DONTNEED : MADV_WILLNEED);
+    }
+#else
+    (void) p; (void) len; (void) drop;
+#endif
+}
+
+// NUMA-aware allocation helper: allocate aligned memory on specified NUMA node
+// Returns nullptr on failure or if NUMA is not initialized
+static void * tier_numa_alloc(size_t align, size_t bytes, int numa_node) {
+    if (!g_numa_initialized || !g_numa_topo.valid || bytes == 0) {
+        void * p = nullptr;
+#if defined(_WIN32)
+        p = _aligned_malloc(bytes, align);
+#else
+        if (posix_memalign(&p, align, bytes) != 0) {
+            p = nullptr;
+        }
+#endif
+        return p;
+    }
+
+    // Clamp numa_node to valid range
+    if (numa_node < 0 || numa_node >= g_numa_topo.n_nodes) {
+        numa_node = 0;
+    }
+
+    void * p = nullptr;
+#if defined(_WIN32)
+    p = _aligned_malloc(bytes, align);
+#else
+    if (posix_memalign(&p, align, bytes) != 0) {
+        p = nullptr;
+    }
+#endif
+    if (!p) {
+        return nullptr;
+    }
+
+    // Bind memory to NUMA node if policy requires it
+    if (g_numa_policy >= LLAMA_CPU_POLICY_NUMA_BIND) {
+        if (llama_cpu_mbind(p, bytes, numa_node) != 0) {
+            TIER_LOG("%s: mbind failed for %zu bytes on node %d, falling back to default policy\n",
+                    __func__, bytes, numa_node);
+        }
+    }
+
+    return p;
+}
+
+// Determine preferred NUMA node for a given layer
+// Uses GPU-to-NUMA mapping if available, otherwise returns first node
+static int tier_get_layer_numa_node(int layer_idx, int n_layers) {
+    if (!g_numa_initialized || !g_numa_topo.valid) {
+        return 0;
+    }
+    if (g_numa_topo.n_nodes <= 1) {
+        return 0;
+    }
+
+    // Simple round-robin distribution across NUMA nodes for layers
+    // In a more sophisticated implementation, we could use layer-to-GPU affinity
+    return layer_idx % g_numa_topo.n_nodes;
+}
+
+// pread helper: portable persistent read for demand fetch
+// POSIX: pread() on a shared read-only fd (thread-safe)
+// Windows: ReadFile+OVERLAPPED (compile-guarded, marked UNTESTED)
+static int g_pread_fd = -1;
+#if defined(_WIN32)
+static HANDLE g_pread_handle = INVALID_HANDLE_VALUE;
+#endif
+static bool g_pread_disabled = false; // KAT failure or mmap-off disables the path
+
+static bool tier_pread_init(const char * path) {
+    if (g_pread_disabled) {
+        return false;
+    }
+#if !defined(_WIN32)
+    g_pread_fd = open(path, O_RDONLY);
+    if (g_pread_fd < 0) {
+        TIER_LOG("%s: pread open failed: %s\n", __func__, strerror(errno));
+        g_pread_disabled = true;
+        return false;
+    }
+#else
+    g_pread_handle = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_pread_handle == INVALID_HANDLE_VALUE) {
+        TIER_LOG("%s: pread CreateFileA failed\n", __func__);
+        g_pread_disabled = true;
+        return false;
+    }
+#endif
+    return true;
+}
+
+static void tier_pread_close() {
+#if !defined(_WIN32)
+    if (g_pread_fd >= 0) {
+        close(g_pread_fd);
+        g_pread_fd = -1;
+    }
+#else
+    if (g_pread_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_pread_handle);
+        g_pread_handle = INVALID_HANDLE_VALUE;
+    }
+#endif
+}
+
+// pread a list of (offset, size) pairs into dest; returns total bytes read or -1 on error
+// coalesces adjacent reads (offset + size == next offset) into a single call
+static ssize_t tier_pread_list(void * dest, const std::vector<std::pair<size_t, size_t>> & spans) {
+    if (g_pread_disabled || spans.empty()) {
+        return -1;
+    }
+    char * dp = (char *) dest;
+    ssize_t total = 0;
+    size_t i = 0;
+    while (i < spans.size()) {
+        size_t off = spans[i].first;
+        size_t sz = spans[i].second;
+        size_t j = i + 1;
+        while (j < spans.size() && spans[j].first == off + sz) {
+            sz += spans[j].second;
+            j++;
+        }
+#if !defined(_WIN32)
+        ssize_t n = pread(g_pread_fd, dp, sz, off);
+        if (n != (ssize_t) sz) {
+            return -1;
+        }
+#else
+        OVERLAPPED ov = {};
+        ov.Offset = (DWORD) off;
+        ov.OffsetHigh = (DWORD) (off >> 32);
+        DWORD n = 0;
+        if (!ReadFile(g_pread_handle, dp, (DWORD) sz, &n, &ov)) {
+            return -1;
+        }
+        if (n != (DWORD) sz) {
+            return -1;
+        }
+#endif
+        dp += sz;
+        total += (ssize_t) sz;
+        i = j;
+    }
+    return total;
+}
+
+// KAT: pread the first 4 KiB of a host expert tensor, byte-compare vs the
+// mmap. offset 0 is unusable: the loader munmaps the metadata fragment after
+// load (llama_model_loader::load_all_data), so the header pages are no
+// longer backed by the file mapping. the tensor span also validates the
+// (data - mmap_base) offset math the fetch path relies on.
+static bool tier_pread_kat(const void * tensor_data, size_t file_off) {
+    if (g_pread_disabled || !tensor_data) {
+        return false;
+    }
+    const size_t K = 4096;
+    char buf[K];
+    ssize_t n = tier_pread_list(buf, {{file_off, K}});
+    if (n != (ssize_t) K) {
+        TIER_LOG("%s: KAT pread failed\n", __func__);
+        g_pread_disabled = true;
+        return false;
+    }
+    if (memcmp(buf, tensor_data, K) != 0) {
+        TIER_LOG("%s: KAT byte mismatch\n", __func__);
+        g_pread_disabled = true;
+        return false;
+    }
+    return true;
+}
+
+namespace llama_expert_tier {
+
+// Runtime state machine for prefill/decode memory reprioritization.
+// States: IDLE -> PREFILL -> TRANSITION -> DECODE -> (optional) PREFILL for reuse.
+// Each state has its own memory profile controlling expert cache, scratch, KV budgets.
+enum runtime_state {
+    RUNTIME_IDLE,
+    RUNTIME_PREFILL,
+    RUNTIME_TRANSITION,
+    RUNTIME_DECODE,
+};
+
+struct runtime_memory_profile {
+    // Per-device budgets (in bytes, 0 = use default/auto)
+    size_t expert_cache_budget_per_device = 0;
+    size_t graph_scratch_budget_per_device = 0;
+    size_t kv_budget = 0;
+    size_t staging_budget = 0;
+    // CPU MoE policy: 0 = off, >0 = number of CPU-MoE layers
+    int cpu_moe_count = 0;
+    // Batch parameters
+    int batch = 0;
+    int ubatch = 0;
+    int threads = 0;
+    int threads_batch = 0;
+};
+
+// Global runtime state and profiles
+static runtime_state g_runtime_state = RUNTIME_IDLE;
+static runtime_memory_profile g_prefill_profile;
+static runtime_memory_profile g_decode_profile;
+
+struct store {
+    ggml_tensor * w_hot  = nullptr; // [ne0, ne1, n_slots] on GPU, sentinel slot zeroed
+    ggml_tensor * lut    = nullptr; // i32 [n_expert] on GPU: expert -> hot slot | sentinel
+    ggml_tensor * mask   = nullptr; // i32 [n_expert] on CPU: 1 = cold
+    ggml_tensor * counts = nullptr; // i32 [n_expert+1] on CPU: selection stats
+    ggml_tensor * ptrs   = nullptr; // i64 [n_expert] on CPU: weight source address (pool slot | mmap)
+    int  il      = -1;
+    int  device_index = -1;
+    bool is_down = false;
+    bool discardable = false; // mmap-backed and not mlocked: pages may be dropped
+    bool poolable    = false; // weights_discardable regardless of LLAMA_EXPERT_MADVISE
+    size_t pool_off = 0;      // offset of this tensor's slice within a pool slot
+};
+
+// One destination-bound promotion transaction. While active, the hot slot
+// is intentionally unreachable from both the old and new expert. The stager
+// owns DMA/completion; expert-tier alone publishes residency after completion.
+struct pending_promotion {
+    bool active = false;
+    int slot = -1;
+    int expert_new = -1;
+    int expert_old = -1;
+    llama_expert_stager_slot_id stage_slot = -1;
+};
+
+// per-layer grouping for stats and online repin
+struct layer_tier {
+    int il       = -1;
+    int n_expert = 0;
+    int n_slots  = 0; // incl. sentinel slot
+    int sentinel = 0;
+    bool full_resident = false; // all experts resident: identity layout, no cold/sentinel path
+    store * sd = nullptr; // store holding the down weight (counts source)
+    std::vector<std::pair<const ggml_tensor *, store *>> ws;
+    std::vector<int32_t> slot_expert; // [n_slots], -1 = empty
+    std::vector<int32_t> lut_host;    // [n_expert]
+    std::vector<float>   score;       // [n_expert], cumulative (LLAMA_EXPERT_DECAY)
+    std::vector<uint64_t> cum;        // [n_expert], exact counts for persistence
+    std::vector<int32_t> dwell;       // [n_slots]
+    // Residency value vs quantization importance separation:
+    // score[] is residency value (frequency * miss_penalty / bytes).
+    // jlens[] is quantization importance (JLens or static heuristic).
+    // They must not be conflated: a rare expert can be high-precision but cold.
+    std::vector<float>   jlens;       // [n_expert], quantization importance (0.0 = unknown)
+    // Segmented cache replacement:
+    // slot_state[]: 0 = probationary, 1 = protected (hot set)
+    // Protected slots resist eviction unless score drops below protected_threshold.
+    std::vector<int32_t> slot_state;  // [n_slots], 0=probationary, 1=protected
+    // Prefill vs decode tracking for pollution protection:
+    // cum_prefill[e] counts expert usage during large prefill batches.
+    // cum_decode[e] counts expert usage during decode batches.
+    // Prefill routing statistics and decode routing statistics tracked separately.
+    // A 100K-token prefill must not evict the entire stable decode hot set.
+    std::vector<uint64_t> cum_prefill; // [n_expert], counts during prefill
+    std::vector<uint64_t> cum_decode;  // [n_expert], counts during decode
+    uint64_t cum_cold = 0, cum_total = 0, cum_graphs = 0;
+    // Recent cold-routing pressure. This is deliberately separate from the
+    // cumulative counters used for persistence/stats: adaptive replacement
+    // should react to current workload drift, not an ancient prompt mix.
+    float cold_ewma = 0.0f;
+    bool  cold_ewma_initialized = false;
+    // RAM pool: slot = one expert across all tiered tensors of this layer
+    char * pool = nullptr;
+    size_t pool_slot_bytes = 0;
+    int    n_pool_slots = 0;
+    std::vector<int32_t> pool_slot_expert; // [n_pool_slots], -1 = empty
+    std::vector<int32_t> pool_dwell;       // [n_pool_slots]
+    // residency contract: 0 free / 1 filling / 2 ready / 3 resident.
+    // the update() window owns FREE/READY/RESIDENT transitions; the prefetch
+    // worker only claims FREE->FILLING->READY mid-step (atomic CAS).
+    std::unique_ptr<std::atomic<int32_t>[]> pool_slot_state; // [n_pool_slots]
+    std::unique_ptr<std::atomic<int32_t>[]> pool_lut;        // [n_expert], -1 = not pooled
+    // spec pool (prefetch): worker-only cache for predicted experts, probe-served
+    char * poolB = nullptr;
+    int    n_slotsB = 0;
+    std::vector<int32_t> ownersB;                // [n_slotsB], -1 = empty
+    std::unique_ptr<std::atomic<int32_t>[]> stateB; // [n_slotsB] 0 free/1 filling/2 ready/3 resident
+    std::unique_ptr<std::atomic<int32_t>[]> lutB;   // [n_expert], -1 = not in B
+    std::unique_ptr<std::atomic<int64_t>[]> lastB;  // [n_slotsB] last-predicted step
+    // GPU staging: async transfer of cold expert weights from CPU pool to GPU.
+    // Implements double-buffered staging (transfer(next) || compute(current)).
+    llama_expert_stager * stager = nullptr;
+    pending_promotion pending;
+};
+
+// Forward declarations for staging functions (defined later in file)
+static llama_expert_stager * create_stager_for_device(
+    ggml_backend_dev_t dev, size_t max_slot_bytes, int max_slots);
+static bool stage_expert_to_gpu(layer_tier & L, int hot_slot, int expert);
+static void publish_pending_promotion(layer_tier & L);
+static void cleanup_stagers();
+
+// Global stagers per device tier
+static std::vector<llama_expert_stager *> g_device_stagers;
+
+static int  g_S        = 16;
+static int  g_tmax     = 16;
+static bool g_adapt    = false;
+
+// Online adaptation currently promotes experts with synchronous backend
+// tensor copies. Keep score collection at full frequency, but heavily
+// amortize actual repins so decode cannot trigger a multi-layer H2D storm.
+static int   g_adapt_interval        = 128;
+static int   g_adapt_warmup          = 128;
+static int   g_adapt_min_dwell       = 64;
+static float g_adapt_promotion_ratio = 1.5f;
+
+// Cold-pressure-aware adaptive cadence. With a good sidecar most layers are
+// already solved; spending replacement scans there is pure overhead. The
+// default cadence is intentionally conservative and can be overridden.
+static bool  g_adapt_cold_gate        = true;
+static float g_adapt_cold_ewma_alpha  = 0.05f;
+static float g_adapt_cold_low         = 0.02f;
+static float g_adapt_cold_mid         = 0.05f;
+static float g_adapt_cold_high        = 0.10f;
+static int   g_adapt_interval_low     = 512;
+static int   g_adapt_interval_mid     = 256;
+static int   g_adapt_interval_high    = 128;
+static int   g_adapt_interval_urgent  = 64;
+
+// Sidecar-driven variable per-layer residency. When no manual S is supplied
+// and useful heat exists, the fixed per-device budget is allocated by
+// marginal covered heat / byte rather than forcing every layer to the same S.
+static bool  g_layer_balance          = true;
+static int   g_layer_min_slots        = 64;
+static float g_layer_heat_prior       = 0.01f; // fraction of mean heat/expert
+
+static uint64_t g_adapt_windows  = 0;
+static uint64_t g_adapt_deferred = 0;
+
+// Destination-bound async promotion. Default ON when ADAPT is enabled and the
+// owning GPU can create a stager. LLAMA_EXPERT_ASYNC_PROMOTE=0 retains the old
+// synchronous copy path for A/B testing and emergency fallback.
+static bool g_async_promote = true;
+static uint64_t g_async_submit = 0;
+static uint64_t g_async_publish = 0;
+static uint64_t g_async_busy = 0;
+static uint64_t g_async_submit_fail = 0;
+static uint64_t g_async_pending_steps = 0;
+
+static bool g_madvise  = true; // LLAMA_EXPERT_MADVISE=0 disables page hints
+static bool g_hot_only = false; // set by build_moe_cold per layer
+
+struct device_tier {
+    ggml_backend_dev_t dev = nullptr;
+    ggml_context * ctx = nullptr;                  // owned for process lifetime
+    ggml_backend_buffer_t buffer = nullptr;        // owned for process lifetime
+    size_t bytes_per_slot = 0;
+    size_t allocated_bytes = 0;
+    int n_tensors = 0;
+    int n_layers = 0;
+    int slots = 0;                                 // max hot experts on any owned layer
+    int min_slots = 0;                             // min hot experts on any owned layer
+    size_t hot_budget = 0;                         // usable bytes after VRAM reserve
+    // Runtime memory profile budgets (set during prefill/decode transitions)
+    size_t expert_cache_budget = SIZE_MAX;         // max bytes for expert cache on this device
+    size_t graph_scratch_budget = SIZE_MAX;        // max bytes for graph scratch on this device
+    size_t kv_budget = SIZE_MAX;                   // max bytes for KV cache on this device
+};
+static std::vector<device_tier> g_device_tiers;
+static ggml_context * g_ctx_cpu = nullptr;
+
+static std::unordered_map<const ggml_tensor *, store> g_stores;
+static std::vector<layer_tier> g_layers;
+static uint64_t g_repins = 0; // hot-set changes since init
+
+static size_t   g_pool_bytes = 0; // LLAMA_EXPERT_RAMPOOL budget in bytes (0 = off)
+static size_t   g_pool_alloc = 0; // resident pool bytes
+static size_t   g_pool_fill_budget = 0; // per-update() fill budget
+static uint64_t g_pool_fills = 0, g_pool_evictions = 0;
+static uint64_t g_pool_hits = 0, g_pool_cold = 0;
+
+static uint64_t g_fetch_us = 0;   // cumulative wall time in pool_fill() memcpy
+static uint64_t g_steps = 0;      // update() calls (= graph computes)
+static FILE *   g_route_log = nullptr; // actual-routing trace (co-opened with pred log)
+
+// pre-gate predictor: immutable CPU mirrors of each MoE layer's router and
+// ffn norm weights. The fused cold op reports its router input x through the
+// predict hook; running the NEXT MoE layer's router on x (with its norm
+// exactly reconstructed as w_next * (x / w_cur)) predicts that layer's
+// experts one layer ahead of demand. No learned parameters: the predictor
+// is the model's own gating function applied early.
+struct pred_layer {
+    int il = -1;
+    int n_routed = 0;
+    std::vector<float> norm;
+    std::vector<float> gate;
+};
+
+static std::vector<pred_layer> g_pred;
+static std::unordered_map<const void *, int> g_pred_ix; // counts->data -> g_pred index
+static bool g_predict = false; // LLAMA_EXPERT_PREDICT=1 enables
+static FILE * g_pred_log = nullptr; // LLAMA_EXPERT_PREDICT_LOG (debug)
+static uint64_t g_pred_pushes = 0;
+
+// prefetch probe: lets a cold op read an expert straight from a READY
+// (fully memcpy'd, not yet published) pool slot instead of the mmap source.
+// keyed by the store's ptrs->data; content is byte-identical either way, so
+// a probe miss costs speed, never correctness.
+struct probe_ctx {
+    const std::atomic<int32_t> * lut;
+    const std::atomic<int32_t> * states;
+    const int32_t * owners;
+    const char * pool;
+    int64_t slot_bytes;
+    int64_t pool_off;
+};
+static std::unordered_map<const void *, probe_ctx> g_probe_ix; // ptrs->data -> ctx
+static std::atomic<uint64_t> g_probe_hits{0}, g_probe_miss{0};
+
+static bool g_dirty = false;
+static std::string g_sidecar_path;
+static uint64_t g_fingerprint = 0;
+
+static const char * pregate_probe(const void * key, int64_t e, const char * fallback) {
+    auto it = g_probe_ix.find(key);
+    if (it == g_probe_ix.end()) {
+        return fallback;
+    }
+    const probe_ctx & c = it->second;
+    const int32_t k = c.lut[e].load(std::memory_order_acquire);
+    if (k >= 0 && c.states[k].load(std::memory_order_acquire) >= 2 && c.owners[k] == (int32_t) e) {
+        g_probe_hits.fetch_add(1, std::memory_order_relaxed);
+        return c.pool + (size_t) k*c.slot_bytes + c.pool_off;
+    }
+    g_probe_miss.fetch_add(1, std::memory_order_relaxed);
+    return fallback;
+}
+
+static uint64_t fnv1a_64(const void * data, size_t len, uint64_t h = 14695981039346656037ULL) {
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_64_str(const char * s, uint64_t h = 14695981039346656037ULL) {
+    return fnv1a_64(s, strlen(s), h);
+}
+
+static uint64_t fnv1a_64_u64(uint64_t v, uint64_t h = 14695981039346656037ULL) {
+    return fnv1a_64(&v, sizeof(v), h);
+}
+
+static uint64_t compute_fingerprint(const llama_model & model) {
+    uint64_t h = 14695981039346656037ULL;
+    const char * arch = llm_arch_name(model.arch);
+    h = fnv1a_64_str(arch ? arch : "unknown", h);
+    h = fnv1a_64_u64((uint64_t) model.size(), h);
+    h = fnv1a_64_u64((uint64_t) model.n_tensors(), h);
+    for (const auto & kv : model.tensors_by_name) {
+        h = fnv1a_64_str(kv.first.c_str(), h);
+        const ggml_tensor * t = kv.second;
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            h = fnv1a_64_u64((uint64_t) t->ne[i], h);
+        }
+    }
+    return h;
+}
+
+static void save_sidecar();
+
+static std::vector<std::vector<float>> load_sidecar(const llama_model & model) {
+    std::vector<std::vector<float>> result;
+    if (g_sidecar_path.empty()) {
+        return result;
+    }
+    std::ifstream in(g_sidecar_path, std::ios::binary);
+    if (!in) {
+        TIER_LOG("%s: no sidecar at %s\n", __func__, g_sidecar_path.c_str());
+        return result;
+    }
+    uint32_t version = 0;
+    uint64_t fp = 0;
+    in.read((char *) &version, sizeof(version));
+    in.read((char *) &fp, sizeof(fp));
+    if (!in || version != 1) {
+        TIER_LOG("%s: sidecar version mismatch (got %u, want 1), ignoring\n", __func__, version);
+        return result;
+    }
+    if (fp != g_fingerprint) {
+        TIER_LOG("%s: sidecar fingerprint mismatch (got %016llx, want %016llx), ignoring\n",
+                __func__, (unsigned long long) fp, (unsigned long long) g_fingerprint);
+        return result;
+    }
+    const int n_layer = model.hparams.n_layer();
+    const int n_expert = model.hparams.n_expert;
+    result.resize(n_layer);
+    for (int il = 0; il < n_layer; il++) {
+        result[il].resize(n_expert);
+        in.read((char *) result[il].data(), n_expert * sizeof(float));
+        if (!in) {
+            TIER_LOG("%s: sidecar truncated at layer %d, ignoring\n", __func__, il);
+            result.clear();
+            return result;
+        }
+    }
+    TIER_LOG("%s: loaded sidecar %s (fingerprint %016llx)\n", __func__, g_sidecar_path.c_str(), (unsigned long long) fp);
+    return result;
+}
+
+static void save_sidecar() {
+    if (!g_dirty || g_sidecar_path.empty() || g_fingerprint == 0) {
+        return;
+    }
+    const std::string tmp = g_sidecar_path + ".tmp";
+    std::ofstream out(tmp, std::ios::binary);
+    if (!out) {
+        TIER_LOG("%s: cannot create %s\n", __func__, tmp.c_str());
+        return;
+    }
+    const uint32_t version = 1;
+    out.write((const char *) &version, sizeof(version));
+    out.write((const char *) &g_fingerprint, sizeof(g_fingerprint));
+    for (const auto & L : g_layers) {
+        if (L.score.empty()) {
+            continue;
+        }
+        out.write((const char *) L.score.data(), L.score.size() * sizeof(float));
+    }
+    out.close();
+    if (!out) {
+        TIER_LOG("%s: write failed for %s\n", __func__, tmp.c_str());
+        std::remove(tmp.c_str());
+        return;
+    }
+#if defined(_WIN32)
+    const bool ok = MoveFileExA(tmp.c_str(), g_sidecar_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    const bool ok = std::rename(tmp.c_str(), g_sidecar_path.c_str()) == 0;
+#endif
+    if (!ok) {
+        TIER_LOG("%s: rename failed for %s\n", __func__, g_sidecar_path.c_str());
+        std::remove(tmp.c_str());
+    } else {
+        TIER_LOG("%s: saved sidecar %s (fingerprint %016llx)\n", __func__, g_sidecar_path.c_str(), (unsigned long long) g_fingerprint);
+    }
+}
+
+// demand-fetch staging ring (LLAMA_EXPERT_PREAD): bounded, page-aligned,
+// owned by the cold path, separate from the score-managed demand pool. the
+// first compute thread to touch a pool-miss expert claims a slot and preads
+// the expert's slices (all tiered tensors of its layer) from the model file;
+// threads claiming different experts pread in parallel; a thread needing an
+// in-flight expert waits on the slot word. a slot is reclaimable only by a
+// claim from a different layer's op: cold ops are serialized by the
+// threadpool, so a slot keyed by another layer has no live readers. no
+// pool/lut/score metadata is touched here; update() stays the single writer.
+// slot word: bits [0:2) state (0 free / 1 claimed / 2 ready), [2:34) expert,
+// [34:64) layer - one atomic word so claim+key is a single CAS.
+static char * g_stage_base = nullptr;
+static size_t g_stage_stride = 0; // page-aligned slot stride
+static int    g_stage_n = 0;
+static std::unique_ptr<std::atomic<uint64_t>[]> g_stage_word; // [g_stage_n]
+static const char * g_stage_mmap = nullptr; // model mmap base (offset math)
+static std::atomic<uint64_t> g_stage_fetches{0}, g_stage_bytes{0};
+static std::atomic<uint64_t> g_stage_stalls{0}, g_stage_fallbacks{0}, g_stage_fails{0};
+static bool g_stage_fail_test = false; // LLAMA_EXPERT_PREAD_FAIL (test-only)
+
+struct stage_ctx {
+    int          il;
+    int64_t      pool_off; // this tensor's offset within a slot
+    const char * w_data;   // mmap base of the tensor (residency check)
+    int64_t      slice;    // per-expert bytes of this tensor
+};
+static std::unordered_map<const void *, stage_ctx> g_stage_ix; // ptrs->data -> ctx
+
+static uint64_t stage_word(int il, int64_t e, uint64_t st) {
+    return ((uint64_t) il << 34) | ((uint64_t) e << 2) | st;
+}
+
+static const char * stage_fetch(const void * key, int64_t e, const char * fallback) {
+    auto it = g_stage_ix.find(key);
+    if (it == g_stage_ix.end()) {
+        return fallback;
+    }
+    const stage_ctx & c = it->second;
+    if (fallback != c.w_data + e*c.slice) {
+        return fallback; // resident: demand pool or a READY spec slot
+    }
+    const uint64_t mykey = stage_word(c.il, e, 0);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        int cand = -1;
+        uint64_t candw = 0;
+        for (int k = 0; k < g_stage_n; k++) {
+            const uint64_t w = g_stage_word[k].load(std::memory_order_acquire);
+            const uint64_t st = w & 3;
+            if (st != 0 && (w & ~3ull) == mykey) {
+                if (st == 2) {
+                    return g_stage_base + (size_t) k*g_stage_stride + c.pool_off;
+                }
+                // claimed by another thread: wait for the fill to finish
+                g_stage_stalls.fetch_add(1, std::memory_order_relaxed);
+                uint64_t v = w;
+                int spins = 0;
+                while ((v = g_stage_word[k].load(std::memory_order_acquire)) == w) {
+                    if ((++spins & 0x3FF) == 0) {
+                        std::this_thread::yield();
+                    }
+                }
+                if ((v & ~3ull) == mykey && (v & 3) == 2) {
+                    return g_stage_base + (size_t) k*g_stage_stride + c.pool_off;
+                }
+                g_stage_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                return fallback; // fill failed: mmap fallback
+            }
+            if (cand < 0 && (st == 0 || (st == 2 && (int) (w >> 34) != c.il))) {
+                cand  = k;
+                candw = w;
+            }
+        }
+        if (cand < 0) {
+            break; // ring full of live slots: mmap fallback
+        }
+        if (!g_stage_word[cand].compare_exchange_strong(candw, mykey | 1,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            continue; // lost the claim race: rescan
+        }
+        char * slot = g_stage_base + (size_t) cand*g_stage_stride;
+        size_t total = 0;
+        bool ok = !g_stage_fail_test;
+        if (ok) {
+            const layer_tier & L = g_layers[c.il];
+            for (const auto & kv : L.ws) {
+                const size_t slice = ggml_nbytes(kv.first)/L.n_expert;
+                const size_t off = (size_t) ((const char *) kv.first->data - g_stage_mmap) + (size_t) e*slice;
+                if (tier_pread_list(slot + kv.second->pool_off, {{off, slice}}) != (ssize_t) slice) {
+                    ok = false;
+                    break;
+                }
+                total += slice;
+            }
+        }
+        if (ok) {
+            g_stage_word[cand].store(mykey | 2, std::memory_order_release);
+            g_stage_fetches.fetch_add(1, std::memory_order_relaxed);
+            g_stage_bytes.fetch_add(total, std::memory_order_relaxed);
+            return slot + c.pool_off;
+        }
+        g_stage_word[cand].store(0, std::memory_order_release);
+        const uint64_t nf = g_stage_fails.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (nf <= 3 || (nf & (nf - 1)) == 0) { // rate-limited
+            TIER_LOG("%s: pread failed (%llu total), mmap fallback\n", __func__, (unsigned long long) nf);
+        }
+        return fallback;
+    }
+    g_stage_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    return fallback;
+}
+
+// prefetch worker: drains predicted (layer, expert) pairs mid-step, claiming
+// FREE pool slots via CAS (FILLING), memcpy'ing from the mmap source, then
+// release-storing READY. owns state 1 only; the update() window owns 0/2/3.
+static std::deque<std::pair<int32_t, int32_t>> g_work_q; // (g_pred target index, expert)
+static std::mutex g_work_mu;
+static std::condition_variable g_work_cv;
+static bool g_work_exit = false;
+static std::vector<std::thread> g_workers;
+static std::atomic<int64_t> g_work_inflight{0};
+static int64_t g_work_budget = 64*1024*1024; // LLAMA_EXPERT_PREFETCH_MB
+static size_t g_poolB_bytes = 0;   // LLAMA_EXPERT_PREFETCH_GB (default 0 = off)
+static size_t g_poolB_alloc = 0;
+static int g_n_workers = 2;        // LLAMA_EXPERT_PREFETCH_THREADS (clamp 1..8)
+static int g_numa_preferred_node = 0; // preferred NUMA node for CPU expert pages
+
+static std::atomic<uint64_t> g_pred_step{0}; // window tick for lastB timestamps
+static uint64_t g_predB_evict = 0; // timestamp evictions by the window
+static uint64_t g_pred_fills = 0, g_pred_published = 0;
+static uint64_t g_pred_drop_hot = 0, g_pred_drop_dup = 0, g_pred_drop_budget = 0, g_pred_drop_full = 0;
+
+static void prefetch_fill(int pi, int e) {
+    layer_tier & L = g_layers[g_pred[pi].il];
+    if (!L.poolB) {
+        return;
+    }
+    if (tier_atomic_load_i32(&L.lut_host[e]) != L.sentinel) {
+        g_pred_drop_hot++;
+        return; // hot already
+    }
+    if (L.pool_lut[e].load(std::memory_order_acquire) >= 0) {
+        g_pred_drop_dup++;
+        return; // in the demand pool already
+    }
+    const int64_t step = (int64_t) g_pred_step.load(std::memory_order_relaxed);
+    const int32_t k0 = L.lutB[e].load(std::memory_order_acquire);
+    if (k0 >= 0) {
+        L.lastB[k0].store(step, std::memory_order_release); // refresh on re-prediction
+        g_pred_drop_dup++;
+        return;
+    }
+    if (g_work_inflight.load(std::memory_order_relaxed) + (int64_t) L.pool_slot_bytes > g_work_budget) {
+        g_pred_drop_budget++;
+        return;
+    }
+    // claim a FREE slot; never evict - the window keeps ~25% of slots free
+    int k = -1;
+    for (int i = 0; i < L.n_slotsB; i++) {
+        int32_t free_state = 0;
+        if (L.stateB[i].compare_exchange_strong(free_state, 1, std::memory_order_acquire)) {
+            k = i;
+            break;
+        }
+    }
+    if (k < 0) {
+        g_pred_drop_full++;
+        return;
+    }
+    int32_t expect = -1;
+    if (!L.lutB[e].compare_exchange_strong(expect, k, std::memory_order_release)) {
+        // another worker won; free the slot, refresh the winner's timestamp
+        L.stateB[k].store(0, std::memory_order_release);
+        L.lastB[expect].store(step, std::memory_order_release);
+        g_pred_drop_dup++;
+        return;
+    }
+    L.ownersB[k] = e;
+    L.lastB[k].store(step, std::memory_order_relaxed);
+    g_work_inflight.fetch_add((int64_t) L.pool_slot_bytes, std::memory_order_relaxed);
+    for (auto & kv : L.ws) {
+        store & st = *kv.second;
+        const size_t slice = ggml_nbytes(kv.first)/L.n_expert;
+        memcpy(L.poolB + (size_t) k*L.pool_slot_bytes + st.pool_off, (const char *) kv.first->data + slice*e, slice);
+    }
+    L.stateB[k].store(2, std::memory_order_release);
+    g_work_inflight.fetch_sub((int64_t) L.pool_slot_bytes, std::memory_order_relaxed);
+    g_pred_fills++;
+}
+
+static void prefetch_worker(int numa_node) {
+    // Set thread affinity to the specified NUMA node (Phase 9)
+    if (g_numa_initialized && numa_node >= 0 && numa_node < g_numa_topo.n_nodes) {
+        llama_cpu_mask_t mask;
+        llama_cpu_mask_from_numa_node(&mask, &g_numa_topo, numa_node);
+        if (llama_cpu_mask_count(&mask) > 0) {
+            llama_cpu_set_affinity_current(&mask);
+        }
+    }
+
+    std::unique_lock<std::mutex> lk(g_work_mu);
+    for (;;) {
+        g_work_cv.wait(lk, [] { return g_work_exit || !g_work_q.empty(); });
+        if (g_work_exit) {
+            return;
+        }
+        const auto req = g_work_q.front();
+        g_work_q.pop_front();
+        lk.unlock();
+        prefetch_fill(req.first, req.second);
+        lk.lock();
+    }
+}
+
+static void pred_shutdown() {
+    if (!g_workers.empty()) {
+        { std::lock_guard<std::mutex> lk(g_work_mu); g_work_exit = true; }
+        g_work_cv.notify_all();
+        for (auto & t : g_workers) {
+            t.join();
+        }
+    }
+}
+
+// called from ggml_compute_forward_moe_cold at ith==0
+static void pregate_hook(const ggml_tensor * counts, const ggml_tensor * x) {
+    static uint64_t seq = 0;
+    const uint64_t cur_seq = seq++; // unconditional: one per op call, aligned with the trace seq
+    if (!counts || !counts->data || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) {
+        return;
+    }
+    auto it = g_pred_ix.find(counts->data);
+    if (it == g_pred_ix.end() || it->second + 1 >= (int) g_pred.size()) {
+        return;
+    }
+    const pred_layer & cur = g_pred[it->second];
+    const pred_layer & nxt = g_pred[it->second + 1];
+    const int64_t ne0 = x->ne[0];
+    if ((int64_t) cur.norm.size() != ne0 || (int64_t) nxt.norm.size() != ne0) {
+        return;
+    }
+    const int64_t n_exp = (int64_t) (nxt.gate.size()/ne0);
+    thread_local std::vector<float> hv, lg;
+    thread_local std::vector<int32_t> idx;
+    hv.resize(ne0);
+    lg.resize(n_exp);
+    idx.resize(n_exp);
+    const int K = nxt.n_routed;
+    for (int64_t t = 0; t < x->ne[1]; t++) {
+        const float * xt = (const float *) ((const char *) x->data + t*x->nb[1]);
+        for (int64_t i = 0; i < ne0; i++) {
+            const float w = cur.norm[i];
+            hv[i] = nxt.norm[i]*(w*w > 1e-12f ? xt[i]/w : 0.0f);
+        }
+        for (int64_t e = 0; e < n_exp; e++) {
+            const float * g = nxt.gate.data() + (size_t) e*ne0;
+            float s = 0.0f;
+            for (int64_t i = 0; i < ne0; i++) {
+                s += g[i]*hv[i];
+            }
+            lg[e] = s;
+        }
+        for (int64_t e = 0; e < n_exp; e++) {
+            idx[e] = (int32_t) e;
+        }
+        std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+                [&](int32_t a, int32_t b) { return lg[a] > lg[b]; });
+        if (g_pred_log) {
+            fprintf(g_pred_log, "%llu,%lld,%d", (unsigned long long) cur_seq, (long long) x->ne[1], nxt.il);
+            for (int k = 0; k < K; k++) {
+                fprintf(g_pred_log, ",%d", idx[k]);
+            }
+            fprintf(g_pred_log, "\n");
+        }
+        if (!g_workers.empty()) {
+            std::lock_guard<std::mutex> lk(g_work_mu);
+            if (g_work_q.size() < 4096) {
+                layer_tier & LT = g_layers[nxt.il];
+                for (int k = 0; k < K; k++) {
+                    if (LT.pool_lut && LT.pool_lut[idx[k]].load(std::memory_order_relaxed) >= 0) {
+                        continue; // already in demand pool
+                    }
+                    g_work_q.emplace_back((int32_t) (it->second + 1), idx[k]);
+                }
+            }
+        }
+        g_pred_pushes++;
+    }
+    if (!g_workers.empty()) {
+        g_work_cv.notify_one();
+    }
+}
+
+static void pred_init(const llama_model & model) {
+    if (!g_predict) {
+        return;
+    }
+    const int n_layer = model.hparams.n_layer();
+    std::vector<float> raw;
+    size_t mirror_bytes = 0;
+    for (int il = 0; il < n_layer; il++) {
+        if (g_layers[il].ws.empty() || !g_layers[il].sd) {
+            continue;
+        }
+        const ggml_tensor * gate = model.layers[il].ffn_gate_inp;
+        // pre-router norm: ffn_norm on classic archs, attn_post_norm on the
+        // hybrid qwen35/qwen36 archs (GGUF post_attention_norm)
+        const ggml_tensor * norm = model.layers[il].ffn_norm;
+        if (!norm) {
+            norm = model.layers[il].attn_post_norm;
+        }
+        if (!gate || !norm || gate->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32) {
+            continue;
+        }
+        const int64_t ne0 = gate->ne[0];
+        const int64_t n_exp = gate->ne[1];
+        if (n_exp != g_layers[il].n_expert || norm->ne[0] != ne0) {
+            continue;
+        }
+        pred_layer pl;
+        pl.il = il;
+        pl.n_routed = model.hparams.n_expert_used;
+        pl.norm.resize(ne0);
+        pl.gate.resize((size_t) n_exp*ne0);
+        ggml_backend_tensor_get(norm, pl.norm.data(), 0, ne0*sizeof(float));
+        ggml_backend_tensor_get(gate, pl.gate.data(), 0, (size_t) n_exp*ne0*sizeof(float));
+        g_pred_ix[g_layers[il].sd->counts->data] = (int) g_pred.size();
+        g_pred.push_back(std::move(pl));
+        mirror_bytes += (size_t) (n_exp + 1)*ne0*sizeof(float);
+    }
+    const bool want_worker = g_predict && g_poolB_bytes > 0 && g_pred.size() >= 2;
+    if (g_pred.size() >= 2 && (g_pred_log || want_worker)) {
+        tier_resolve_moe_hooks();
+        MOE_PREDICT_HOOK(pregate_hook);
+    }
+    if (want_worker) {
+        for (auto & kv : g_stores) {
+            store & st = kv.second;
+            if (!st.ptrs || !st.ptrs->data) {
+                continue;
+            }
+            layer_tier & L = g_layers[st.il];
+            if (!L.poolB || L.n_slotsB <= 0) {
+                continue;
+            }
+            probe_ctx c{ L.lutB.get(), L.stateB.get(), L.ownersB.data(),
+                         L.poolB, (int64_t) L.pool_slot_bytes, (int64_t) st.pool_off };
+            g_probe_ix[st.ptrs->data] = c;
+        }
+        tier_resolve_moe_hooks();
+        MOE_PROBE_HOOK(pregate_probe);
+        for (int i = 0; i < g_n_workers; i++) {
+            // Distribute workers across NUMA nodes (round-robin)
+            int numa_node = g_numa_initialized ? (i % g_numa_topo.n_nodes) : -1;
+            g_workers.emplace_back(prefetch_worker, numa_node);
+        }
+        atexit(pred_shutdown); // registered after dump_stats: runs first (reverse order)
+    }
+    char wrk[64] = "";
+    if (want_worker) {
+        snprintf(wrk, sizeof(wrk), ", prefetching (%d threads)", g_n_workers);
+    }
+    TIER_LOG("%s: pre-gate predictor: %zu layers, %.1f MiB mirrors%s\n", __func__,
+            g_pred.size(), (double) mirror_bytes/(1024.0*1024.0),
+            want_worker ? wrk : (g_pred.size() >= 2 && g_pred_log ? ", logging" : " (inactive)"));
+}
+
+
+
+// RAM pool (LLAMA_EXPERT_RAMPOOL): per-layer contiguous blocks, one tier
+// below VRAM. cold ops read weights through store::ptrs (pool slot or mmap
+// fallback). all mutations happen on the host between compute steps (post
+// sched sync); the compute threads only read the tables, lock-free.
+#define POOL_ALIGN 64
+
+static size_t pool_align(size_t n) {
+    return (n + POOL_ALIGN - 1) & ~(size_t) (POOL_ALIGN - 1);
+}
+
+// point every store's ptrs[e] at the expert's current location
+static void pool_publish(layer_tier & L, int e) {
+    const int k = L.pool_lut[e];
+    for (auto & kv : L.ws) {
+        store & st = *kv.second;
+        if (!st.ptrs) {
+            continue;
+        }
+        const size_t slice = ggml_nbytes(kv.first)/L.n_expert;
+        const char * addr = k >= 0 ? L.pool + (size_t) k*L.pool_slot_bytes + st.pool_off
+                                   : (const char *) kv.first->data + slice*e;
+        ((int64_t *) st.ptrs->data)[e] = (int64_t) (uintptr_t) addr;
+    }
+}
+
+// copy expert e from the mmap source into pool slot k and publish it; the
+// mmap copy is dropped afterwards: the pool is the sole resident copy
+static void pool_fill(layer_tier & L, int k, int e) {
+    int32_t free_state = 0;
+    if (!L.pool_slot_state[k].compare_exchange_strong(free_state, 3, std::memory_order_acquire)) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    for (auto & kv : L.ws) {
+        store & st = *kv.second;
+        const size_t slice = ggml_nbytes(kv.first)/L.n_expert;
+        const char * src = (const char *) kv.first->data + slice*e;
+        memcpy(L.pool + (size_t) k*L.pool_slot_bytes + st.pool_off, src, slice);
+        if (st.poolable) {
+            tier_madvise(src, slice, true);
+        }
+    }
+    g_fetch_us += (uint64_t)(ggml_time_us() - t0);
+    L.pool_slot_expert[k] = e;
+    L.pool_lut[e] = k;
+    L.pool_dwell[k] = 0;
+    pool_publish(L, e);
+    g_pool_fills++;
+
+    // Do not stage into the transport scratch buffer here. The transport is
+    // deliberately separate from the real w_hot promotion path; copying an
+    // expert into an unattached scratch allocation would waste PCIe bandwidth
+    // and, in the old prototype, leaked staging slots. Production promotion
+    // remains in maybe_update() until destination-bound async tensor sets are
+    // wired and correctness-gated.
+}
+
+static void pool_evict(layer_tier & L, int k) {
+    const int e = L.pool_slot_expert[k];
+    if (e < 0) {
+        return;
+    }
+    L.pool_slot_expert[k] = -1;
+    L.pool_lut[e] = -1;
+    L.pool_slot_state[k].store(0, std::memory_order_release);
+    L.pool_dwell[k] = 0;
+    pool_publish(L, e); // back to the mmap fallback
+    g_pool_evictions++;
+}
+
+static bool parse_heat_csv(const std::string & path, int n_layer,
+        std::vector<std::vector<std::pair<int64_t, int32_t>>> & heat) {
+    std::ifstream in(path);
+    if (!in) {
+        LLAMA_LOG_ERROR("%s: cannot open heat csv '%s'\n", __func__, path.c_str());
+        return false;
+    }
+    heat.resize(n_layer);
+    std::string line;
+    std::getline(in, line); // header
+    while (std::getline(in, line)) {
+        std::stringstream ss(line);
+        std::string tok;
+        std::vector<int64_t> vals;
+        while (std::getline(ss, tok, ',')) {
+            vals.push_back(std::stoll(tok));
+        }
+        if (vals.size() < 3) {
+            continue;
+        }
+        const int il = (int) vals[0];
+        if (il < 0 || il >= n_layer) {
+            continue;
+        }
+        heat[il].emplace_back(vals[2], (int32_t) vals[1]);
+    }
+    return true;
+}
+
+// Publish one completed destination-bound promotion. The stager owns only
+// transfer completion; this function is the sole transition that makes the new
+// expert reachable by the model graph.
+static void publish_pending_promotion(layer_tier & L) {
+    if (!L.pending.active || !L.stager) {
+        return;
+    }
+
+    const int ready = llama_expert_stager_poll(L.stager, L.pending.stage_slot);
+    if (ready == 0) {
+        g_async_pending_steps++;
+        return;
+    }
+    if (ready < 0) {
+        // Fail closed: the slot remains unreachable and both experts stay cold.
+        // Release only if the stager recognizes the slot lifecycle; release is
+        // blocking-safe and used here solely on an invalid terminal state.
+        llama_expert_stager_release_slot(L.stager, L.pending.stage_slot);
+        L.pending = {};
+        g_async_submit_fail++;
+        return;
+    }
+
+    const int si   = L.pending.slot;
+    const int enew = L.pending.expert_new;
+
+    // Destination bytes are complete. Publish the host routing view first,
+    // then copy the tiny LUT to each backend-local store. The previous victim
+    // was already demoted before H2D began and therefore remains cold.
+    tier_atomic_store_i32(&L.lut_host[enew], si);
+    L.slot_expert[si] = enew;
+    L.dwell[si] = 0;
+    if (si >= 0 && si < (int) L.slot_state.size()) {
+        L.slot_state[si] = 0; // probationary
+    }
+
+    for (auto & kv : L.ws) {
+        store & st = *kv.second;
+        ggml_backend_tensor_set(st.lut, L.lut_host.data(), 0, L.n_expert*sizeof(int32_t));
+        int32_t * m = (int32_t *) st.mask->data;
+        m[enew] = 0;
+    }
+
+    // If the promoted expert still has a RAM-pool copy, recycle it only after
+    // publication. The H2D transaction copied from pinned staging memory, so
+    // the pool is no longer part of the transfer lifetime.
+    if (L.pool && L.pool_lut && L.pool_lut[enew] >= 0) {
+        const int k = L.pool_lut[enew];
+        if (L.pool_slot_state[k].load(std::memory_order_acquire) != 1) {
+            L.pool_slot_expert[k] = -1;
+            L.pool_slot_state[k].store(0, std::memory_order_release);
+            L.pool_lut[enew] = -1;
+            L.pool_dwell[k] = 0;
+            pool_publish(L, enew);
+            g_pool_evictions++;
+        }
+    }
+
+    llama_expert_stager_release_slot(L.stager, L.pending.stage_slot);
+    L.pending = {};
+    g_repins++;
+    g_async_publish++;
+}
+
+// consume selection counts, update decayed scores + cumulative stats, and
+// (LLAMA_EXPERT_ADAPT) repin at most one slot. called after graph compute has
+// synchronized, so a victim slot can safely be made unreachable before an
+// async overwrite begins.
+static void maybe_update(layer_tier & L) {
+    if (!L.sd || !L.sd->counts->data) {
+        return;
+    }
+
+    // FULL_RESIDENT layers: no adaptation needed, all experts always hot.
+    // No counts, no scores, no adaptation. Skip entirely.
+    if (L.full_resident) {
+        return;
+    }
+
+    int32_t * cnt = (int32_t *) L.sd->counts->data;
+    const int n = L.n_expert;
+    if (cnt[n] == 0) {
+        // No routing counts need attribution, so a completed transfer may be
+        // published immediately without risking old-mask/new-mask skew.
+        publish_pending_promotion(L);
+        return;
+    }
+    const int32_t * mask = (const int32_t *) L.sd->mask->data;
+
+    static const float decay = [] {
+        const char * e = getenv("LLAMA_EXPERT_DECAY");
+        return e ? (float) atof(e) : 0.999f;
+    }();
+
+    const uint64_t step_total = (uint64_t) cnt[n];
+    uint64_t step_cold = 0;
+    for (int e = 0; e < n; e++) {
+        if (cnt[e] > 0) {
+            g_dirty = true;
+        }
+        L.score[e] = L.score[e]*decay + (float) cnt[e];
+        L.cum[e]  += (uint64_t) cnt[e];
+        if (mask[e]) {
+            step_cold += (uint64_t) cnt[e];
+            L.cum_cold += (uint64_t) cnt[e];
+            if (L.pool) {
+                g_pool_cold += (uint64_t) cnt[e];
+                if (L.pool_lut[e] >= 0) {
+                    g_pool_hits += (uint64_t) cnt[e];
+                }
+            }
+        }
+        cnt[e] = 0;
+    }
+    L.cum_total += step_total;
+    L.cum_graphs++;
+    cnt[n] = 0;
+
+    if (step_total > 0) {
+        const float cold_now = (float) step_cold / (float) step_total;
+        if (!L.cold_ewma_initialized) {
+            L.cold_ewma = cold_now;
+            L.cold_ewma_initialized = true;
+        } else {
+            L.cold_ewma += g_adapt_cold_ewma_alpha * (cold_now - L.cold_ewma);
+        }
+    }
+
+    // Counts above belong to the graph that used the OLD residency mask.
+    // Only after consuming them may a completed DMA transaction publish its
+    // new LUT/mask. Publishing before accounting subtly attributed the prior
+    // graph to the new residency and biased cold-rate/adaptation statistics.
+    publish_pending_promotion(L);
+
+    // publish completed prefetch fills (READY -> RESIDENT); recycle any whose
+    // expert went hot mid-fill or that pool A picked up. then keep ~25% of
+    // slots free for the worker by evicting the oldest-timestamped.
+    if (L.poolB && L.n_slotsB > 0) {
+        for (int k = 0; k < L.n_slotsB; k++) {
+            if (L.stateB[k].load(std::memory_order_acquire) != 2) {
+                continue;
+            }
+            const int32_t e = L.ownersB[k];
+            if (tier_atomic_load_i32(&L.lut_host[e]) != L.sentinel || L.pool_lut[e].load(std::memory_order_relaxed) >= 0) {
+                L.lutB[e].store(-1, std::memory_order_release);
+                L.ownersB[k] = -1;
+                L.stateB[k].store(0, std::memory_order_release);
+                continue;
+            }
+            L.stateB[k].store(3, std::memory_order_release);
+            g_pred_published++;
+        }
+        int free_n = 0;
+        for (int k = 0; k < L.n_slotsB; k++) {
+            if (L.stateB[k].load(std::memory_order_acquire) == 0) {
+                free_n++;
+            }
+        }
+        const int target = L.n_slotsB/4 + 1;
+        while (free_n < target) {
+            int kv = -1;
+            int64_t tmin = INT64_MAX;
+            for (int k = 0; k < L.n_slotsB; k++) {
+                const int32_t st = L.stateB[k].load(std::memory_order_acquire);
+                if (st != 2 && st != 3) {
+                    continue;
+                }
+                const int64_t v = L.lastB[k].load(std::memory_order_acquire);
+                if (v < tmin) {
+                    tmin = v;
+                    kv = k;
+                }
+            }
+            if (kv < 0) {
+                break;
+            }
+            const int32_t e = L.ownersB[kv];
+            if (e >= 0) {
+                L.lutB[e].store(-1, std::memory_order_release);
+            }
+            L.ownersB[kv] = -1;
+            L.stateB[kv].store(0, std::memory_order_release);
+            g_predB_evict++;
+            free_n++;
+        }
+    }
+
+    if (!g_adapt) {
+        return;
+    }
+
+    // Continue collecting routing statistics while H2D overlaps the next
+    // graph, but never reuse this layer's destination slot until publication.
+    if (L.pending.active) {
+        g_async_busy++;
+        return;
+    }
+
+    for (int s = 0; s < L.n_slots; s++) {
+        L.dwell[s]++;
+        // Transition probationary slots to protected after sufficient dwell
+        // and score. Protected slots resist eviction unless score drops.
+        const int e = L.slot_expert[s];
+        if (e >= 0 && L.slot_state[s] == 0 && L.dwell[s] >= g_adapt_min_dwell && L.score[e] > 2.0f) {
+            L.slot_state[s] = 1; // promote to protected
+        }
+    }
+
+    // Synchronous promotion is expensive today. Do not stop collecting
+    // routing statistics, but only permit replacement in staggered windows.
+    if (L.cum_graphs < (uint64_t) g_adapt_warmup) {
+        g_adapt_deferred++;
+        return;
+    }
+
+    int effective_interval = g_adapt_interval;
+    if (g_adapt_cold_gate && L.cold_ewma_initialized) {
+        if (L.cold_ewma < g_adapt_cold_low) {
+            effective_interval = g_adapt_interval_low;
+        } else if (L.cold_ewma < g_adapt_cold_mid) {
+            effective_interval = g_adapt_interval_mid;
+        } else if (L.cold_ewma < g_adapt_cold_high) {
+            effective_interval = g_adapt_interval_high;
+        } else {
+            effective_interval = g_adapt_interval_urgent;
+        }
+    }
+    effective_interval = std::max(1, effective_interval);
+
+    if (effective_interval > 1) {
+        const uint64_t since_warmup =
+                L.cum_graphs - (uint64_t) g_adapt_warmup;
+
+        const uint64_t n_layers =
+                g_layers.empty() ? 1 : (uint64_t) g_layers.size();
+
+        // Spread layers across each layer's pressure-selected cadence. High
+        // cold-rate layers receive more opportunities while solved layers
+        // quietly fall back to 256/512-step maintenance cadence.
+        const uint64_t phase =
+                ((uint64_t) L.il * (uint64_t) effective_interval) / n_layers;
+
+        if ((since_warmup % (uint64_t) effective_interval) != phase) {
+            g_adapt_deferred++;
+            return;
+        }
+    }
+
+    g_adapt_windows++;
+
+    // Segmented/LFU-like cache replacement with hysteresis:
+    // Protected slots resist eviction; probationary slots are fair game.
+    // Prefill pollution protection: prefer evicting slots holding experts
+    // that were activated mostly during prefill, not decode.
+    //
+    // Scoring for eviction:
+    //   score[e] = residency value (frequency * miss_penalty / bytes)
+    //   decode_ratio[e] = cum_decode[e] / (cum_prefill[e] + cum_decode[e] + 1)
+    //   eviction_priority = score[e] * decode_ratio[e]
+    // Lower eviction_priority = better candidate for eviction.
+    static const float protected_threshold = 1.5f; // hysteresis factor
+    const int min_dwell = g_adapt_min_dwell;
+    const float promotion_ratio = g_adapt_promotion_ratio;
+
+    // coldest hot slot (empty slots count as score 0); prefer evicting
+    // probationary slots and prefill-polluted experts
+    int si = -1;
+    float smin = FLT_MAX;
+    for (int s = 0; s < L.n_slots; s++) {
+        if (s == L.sentinel) {
+            continue;
+        }
+        const int e = L.slot_expert[s];
+        if (e < 0) {
+            // Empty slot is always the best eviction candidate
+            smin = -1.0f;
+            si = s;
+            break;
+        }
+        // Protected slots resist eviction unless score drops below threshold
+        if (L.slot_state[s] == 1 && L.score[e] > protected_threshold) {
+            continue;
+        }
+        // Compute eviction priority: lower = better candidate
+        // Penalize experts activated mostly during decode (stable hot set)
+        const uint64_t total = L.cum_prefill[e] + L.cum_decode[e] + 1;
+        const float decode_ratio = (float) L.cum_decode[e] / (float) total;
+        const float eviction_priority = L.score[e] * decode_ratio;
+        if (eviction_priority < smin) {
+            smin = eviction_priority;
+            si = s;
+        }
+    }
+    // hottest cold expert (by residency value score)
+    int ec = -1;
+    float sc = 0.0f;
+    for (int e = 0; e < n; e++) {
+        if (mask[e] && L.score[e] > sc) {
+            sc = L.score[e];
+            ec = e;
+        }
+    }
+    if (si >= 0 && ec >= 0) {
+        const int eold = L.slot_expert[si];
+        if (eold < 0 || (L.dwell[si] >= min_dwell && sc > promotion_ratio * smin)) {
+            // Destination-bound async path. llama_context synchronizes the
+            // previous graph before update(), so it is safe to demote the
+            // victim now. The next graph sees both victim and candidate cold
+            // while H2D overwrites the unreachable slot in parallel.
+            if (g_async_promote && L.stager) {
+                // Demote victim before transfer submission. Candidate is already
+                // cold/sentinel and remains so until publish_pending_promotion().
+                if (eold >= 0) {
+                    tier_atomic_store_i32(&L.lut_host[eold], L.sentinel);
+                }
+                tier_atomic_store_i32(&L.lut_host[ec], L.sentinel);
+                L.slot_expert[si] = -1;
+
+                for (auto & kv : L.ws) {
+                    const ggml_tensor * w = kv.first;
+                    store & st = *kv.second;
+                    ggml_backend_tensor_set(st.lut, L.lut_host.data(), 0, n*sizeof(int32_t));
+                    int32_t * m = (int32_t *) st.mask->data;
+                    m[ec] = 1;
+                    if (eold >= 0) {
+                        m[eold] = 1;
+                        if (st.discardable) {
+                            const size_t slice = ggml_nbytes(w)/n;
+                            tier_madvise((const char *) w->data + slice*(size_t) eold, slice, false);
+                        }
+                    }
+                }
+
+                if (stage_expert_to_gpu(L, si, ec)) {
+                    L.pending.expert_old = eold;
+                    return;
+                }
+
+                // Submission failed before any destination copy was queued.
+                // Restore the victim mapping so a transient lack of staging
+                // slots never throws away useful residency.
+                if (eold >= 0) {
+                    tier_atomic_store_i32(&L.lut_host[eold], si);
+                    L.slot_expert[si] = eold;
+                }
+                for (auto & kv : L.ws) {
+                    store & st = *kv.second;
+                    ggml_backend_tensor_set(st.lut, L.lut_host.data(), 0, n*sizeof(int32_t));
+                    int32_t * m = (int32_t *) st.mask->data;
+                    if (eold >= 0) {
+                        m[eold] = 0;
+                    }
+                }
+                return;
+            }
+
+            // Synchronous fallback retained for explicit A/B testing
+            // (LLAMA_EXPERT_ASYNC_PROMOTE=0) and unsupported devices.
+            const bool ec_pooled = L.pool && L.pool_lut[ec] >= 0;
+            tier_atomic_store_i32(&L.lut_host[ec], si);
+            if (eold >= 0) {
+                tier_atomic_store_i32(&L.lut_host[eold], L.sentinel);
+            }
+            for (auto & kv : L.ws) {
+                const ggml_tensor * w = kv.first;
+                store & st = *kv.second;
+                const size_t slice = ggml_nbytes(w)/n;
+                const char * srcp = st.ptrs ? (const char *) (uintptr_t) ((const int64_t *) st.ptrs->data)[ec]
+                                            : (const char *) w->data + slice*ec;
+                ggml_backend_tensor_set(st.w_hot, srcp, slice*si, slice);
+                if (st.discardable) {
+                    tier_madvise((const char *) w->data + slice*ec, slice, true);
+                    if (eold >= 0) {
+                        tier_madvise((const char *) w->data + slice*eold, slice, false);
+                    }
+                }
+                ggml_backend_tensor_set(st.lut, L.lut_host.data(), 0, n*sizeof(int32_t));
+                int32_t * m = (int32_t *) st.mask->data;
+                m[ec] = 0;
+                if (eold >= 0) {
+                    m[eold] = 1;
+                }
+            }
+            if (ec_pooled) {
+                const int k = L.pool_lut[ec];
+                if (L.pool_slot_state[k].load(std::memory_order_acquire) != 1) {
+                    L.pool_slot_expert[k] = -1;
+                    L.pool_slot_state[k].store(0, std::memory_order_release);
+                    L.pool_lut[ec] = -1;
+                    L.pool_dwell[k] = 0;
+                    pool_publish(L, ec);
+                    g_pool_evictions++;
+                }
+            }
+            L.slot_expert[si] = ec;
+            L.dwell[si] = 0;
+            g_repins++;
+        }
+    }
+
+    // RAM pool: same hysteresis shape as the hot tier, one level down
+    if (L.pool && L.n_pool_slots > 0) {
+        for (int k = 0; k < L.n_pool_slots; k++) {
+            L.pool_dwell[k]++;
+        }
+        // coldest pooled slot (empty slots count as score 0); FILLING/READY
+        // slots are the publish pass's (defensive: pool A never sees them)
+        int ki = -1;
+        float pmin = FLT_MAX;
+        for (int k = 0; k < L.n_pool_slots; k++) {
+            if (L.pool_slot_state[k].load(std::memory_order_acquire) == 1 ||
+                L.pool_slot_state[k].load(std::memory_order_acquire) == 2) {
+                continue;
+            }
+            const float v = L.pool_slot_expert[k] < 0 ? 0.0f : L.score[L.pool_slot_expert[k]];
+            if (v < pmin) {
+                pmin = v;
+                ki = k;
+            }
+        }
+        // hottest cold expert that is neither hot nor pooled
+        int ep = -1;
+        float sp = 0.0f;
+        for (int e = 0; e < n; e++) {
+            if (mask[e] && L.pool_lut[e] < 0 && L.score[e] > sp) {
+                sp = L.score[e];
+                ep = e;
+            }
+        }
+        if (ki >= 0 && ep >= 0 && g_pool_fill_budget >= L.pool_slot_bytes) {
+            const int ev = L.pool_slot_expert[ki];
+            if (ev < 0 || (L.pool_dwell[ki] >= 32 && sp > 1.5f*pmin)) {
+                pool_evict(L, ki);
+                pool_fill(L, ki, ep);
+                g_pool_fill_budget -= L.pool_slot_bytes;
+            }
+        }
+    }
+}
+
+static void dump_stats() {
+    if (const char * p = getenv("LLAMA_EXPERT_STATS")) {
+        FILE * f = strcmp(p, "1") ? fopen(p, "w") : stderr;
+        if (f) {
+            fprintf(f,
+                    "expert_tier: repins %llu adapt_windows %llu deferred %llu "
+                    "warmup %d interval %d min_dwell %d ratio %.2f cold_gate %d\n",
+                    (unsigned long long) g_repins,
+                    (unsigned long long) g_adapt_windows,
+                    (unsigned long long) g_adapt_deferred,
+                    g_adapt_warmup,
+                    g_adapt_interval,
+                    g_adapt_min_dwell,
+                    g_adapt_promotion_ratio,
+                    g_adapt_cold_gate ? 1 : 0);
+            uint64_t pending = 0;
+            for (const auto & L : g_layers) {
+                pending += L.pending.active ? 1 : 0;
+            }
+            fprintf(f,
+                    "expert_async: enabled %d submit %llu publish %llu busy %llu submit_fail %llu pending_steps %llu pending %llu\n",
+                    g_async_promote ? 1 : 0,
+                    (unsigned long long) g_async_submit,
+                    (unsigned long long) g_async_publish,
+                    (unsigned long long) g_async_busy,
+                    (unsigned long long) g_async_submit_fail,
+                    (unsigned long long) g_async_pending_steps,
+                    (unsigned long long) pending);
+            if (g_pool_bytes) {
+                fprintf(f, "expert_pool: fills %llu evictions %llu hits %llu / %llu cold (%.1f%%) resident %.2f GiB\n",
+                        (unsigned long long) g_pool_fills, (unsigned long long) g_pool_evictions,
+                        (unsigned long long) g_pool_hits, (unsigned long long) g_pool_cold,
+                        g_pool_cold ? 100.0*(double) g_pool_hits/(double) g_pool_cold : 0.0,
+                        (double) g_pool_alloc/(double) (1 << 30));
+            }
+            if (g_pred.size() >= 2) {
+                fprintf(f, "expert_predict: pushes %llu fills %llu published %llu specevict %llu probe %llu/%llu drop hot %llu dup %llu budget %llu full %llu\n",
+                        (unsigned long long) g_pred_pushes, (unsigned long long) g_pred_fills,
+                        (unsigned long long) g_pred_published, (unsigned long long) g_predB_evict,
+                        (unsigned long long) g_probe_hits.load(), (unsigned long long) g_probe_miss.load(),
+                        (unsigned long long) g_pred_drop_hot, (unsigned long long) g_pred_drop_dup,
+                        (unsigned long long) g_pred_drop_budget, (unsigned long long) g_pred_drop_full);
+            }
+            if (g_stage_n > 0) {
+                fprintf(f, "expert_pread: fetches %llu bytes %llu stalls %llu fallbacks %llu fails %llu\n",
+                        (unsigned long long) g_stage_fetches.load(),
+                        (unsigned long long) g_stage_bytes.load(),
+                        (unsigned long long) g_stage_stalls.load(),
+                        (unsigned long long) g_stage_fallbacks.load(),
+                        (unsigned long long) g_stage_fails.load());
+            }
+            {
+                const uint64_t cold_us = MOE_TIMER_HOOK();
+                fprintf(f, "expert_timers: steps %llu fetch %llu us (%.2f ms/step) cold_compute %llu us (%.2f ms/step)\n",
+                        (unsigned long long) g_steps,
+                        (unsigned long long) g_fetch_us,
+                        g_steps ? (double) g_fetch_us / (double) g_steps / 1000.0 : 0.0,
+                        (unsigned long long) cold_us,
+                        g_steps ? (double) cold_us / (double) g_steps / 1000.0 : 0.0);
+            }
+            for (const auto & L : g_layers) {
+                if (L.ws.empty() || L.cum_total == 0) {
+                    continue;
+                }
+                const int resident_slots = L.full_resident ? L.n_expert : std::max(0, L.n_slots - 1);
+                fprintf(f, "layer %2d: S %d cold %llu / %llu (%.1f%%) ewma %.1f%% graphs %llu\n", L.il,
+                        resident_slots,
+                        (unsigned long long) L.cum_cold, (unsigned long long) L.cum_total,
+                        100.0*(double) L.cum_cold/(double) L.cum_total,
+                        100.0*(double) L.cold_ewma,
+                        (unsigned long long) L.cum_graphs);
+            }
+            // invariant: mask agrees with lut, slot<->expert bijection holds
+            for (const auto & L : g_layers) {
+                if (!L.sd) {
+                    continue;
+                }
+                const int32_t * m = (const int32_t *) L.sd->mask->data;
+                int bad = 0;
+                for (int e = 0; e < L.n_expert; e++) {
+                    const int want = (L.lut_host[e] == L.sentinel) ? 1 : 0;
+                    if (m[e] != want) {
+                        bad++;
+                    }
+                }
+                for (int s = 0; s < L.n_slots; s++) {
+                    if (s == L.sentinel || L.slot_expert[s] < 0) {
+                        continue;
+                    }
+                    if (L.lut_host[L.slot_expert[s]] != s) {
+                        bad++;
+                    }
+                }
+                if (L.pool) {
+                    for (int k = 0; k < L.n_pool_slots; k++) {
+                        if (L.pool_slot_expert[k] >= 0 && L.pool_lut[L.pool_slot_expert[k]] != k) {
+                            bad++;
+                        }
+                    }
+                    for (int e = 0; e < L.n_expert; e++) {
+                        const int k = L.pool_lut[e];
+                        if (k >= 0 && L.pool_slot_expert[k] != e) {
+                            bad++; // pool<->expert bijection, all claimed states
+                        } else if (k >= 0 && L.pool_slot_state[k] == 3 && m[e] != 1) {
+                            bad++; // resident implies cold
+                        }
+                    }
+                }
+                if (L.poolB) {
+                    for (int e = 0; e < L.n_expert; e++) {
+                        const int k = L.lutB[e];
+                        if (k >= 0 && L.ownersB[k] != e) {
+                            bad++;
+                        }
+                    }
+                    for (int k = 0; k < L.n_slotsB; k++) {
+                        if (L.ownersB[k] >= 0 && (int32_t) L.lutB[L.ownersB[k]].load() != k) {
+                            bad++;
+                        }
+                    }
+                }
+                if (bad) {
+                    fprintf(f, "layer %2d: INVARIANT VIOLATIONS %d\n", L.il, bad);
+                }
+            }
+            if (f != stderr) {
+                fclose(f);
+            }
+        }
+    }
+    if (const char * p = getenv("LLAMA_EXPERT_USAGE")) {
+        FILE * f = fopen(p, "w");
+        if (f) {
+            fprintf(f, "layer,expert,count\n");
+            for (const auto & L : g_layers) {
+                if (L.cum.empty()) {
+                    continue;
+                }
+                for (int e = 0; e < L.n_expert; e++) {
+                    if (L.cum[e] > 0) {
+                        fprintf(f, "%d,%d,%llu\n", L.il, e, (unsigned long long) L.cum[e]);
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
+}
+
+void update() {
+    g_pred_step.fetch_add(1, std::memory_order_relaxed);
+    g_steps++;
+    for (auto & L : g_layers) {
+        g_pool_fill_budget = 16 << 20;
+        maybe_update(L);
+    }
+}
+
+size_t expert_weight_bytes(const llama_model & model) {
+    size_t b = 0;
+    for (int il = 0; il < (int) model.hparams.n_layer(); il++) {
+        const llama_layer & l = model.layers[il];
+        for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+            if (w) {
+                b += ggml_nbytes(w);
+            }
+        }
+    }
+    return b;
+}
+
+void init(const llama_model & model) {
+    if (!g_layers.empty()) {
+        return; // already initialized
+    }
+
+    // Dense models (no MoE): expert tier is irrelevant. Bypass completely.
+    // This keeps 27B path clean: no heatmap, no hot store, no cold op,
+    // no RAM pool, no predictor, no repinning overhead.
+    if (model.hparams.n_expert == 0) {
+        TIER_LOG("%s: expert tiering disabled (dense model, no MoE experts)\n", __func__);
+        return;
+    }
+    const char * env_s   = getenv("LLAMA_EXPERT_S");
+    const char * env_hot = getenv("LLAMA_EXPERT_HOT");
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT")) {
+        g_adapt = atoi(e) != 0;
+    } else {
+        g_adapt = true; // Auto-fit and online adaptation ON by default
+    }
+
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_INTERVAL")) {
+        g_adapt_interval = std::max(1, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_WARMUP")) {
+        g_adapt_warmup = std::max(0, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_MIN_DWELL")) {
+        g_adapt_min_dwell = std::max(1, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_RATIO")) {
+        g_adapt_promotion_ratio = std::max(1.0f, (float) atof(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_COLD_GATE")) {
+        g_adapt_cold_gate = atoi(e) != 0;
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_COLD_ALPHA")) {
+        g_adapt_cold_ewma_alpha = std::min(1.0f, std::max(0.001f, (float) atof(e)));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_COLD_LOW")) {
+        g_adapt_cold_low = std::max(0.0f, (float) atof(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_COLD_MID")) {
+        g_adapt_cold_mid = std::max(g_adapt_cold_low, (float) atof(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_COLD_HIGH")) {
+        g_adapt_cold_high = std::max(g_adapt_cold_mid, (float) atof(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_INTERVAL_LOW")) {
+        g_adapt_interval_low = std::max(1, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_INTERVAL_MID")) {
+        g_adapt_interval_mid = std::max(1, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_INTERVAL_HIGH")) {
+        g_adapt_interval_high = std::max(1, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ADAPT_INTERVAL_URGENT")) {
+        g_adapt_interval_urgent = std::max(1, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_LAYER_BALANCE")) {
+        g_layer_balance = atoi(e) != 0;
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_LAYER_MIN_S")) {
+        g_layer_min_slots = std::max(1, atoi(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_LAYER_HEAT_PRIOR")) {
+        g_layer_heat_prior = std::max(0.0f, (float) atof(e));
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_ASYNC_PROMOTE")) {
+        g_async_promote = atoi(e) != 0;
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_MADVISE")) {
+        g_madvise = atoi(e) != 0;
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_RAMPOOL")) {
+        g_pool_bytes = (size_t) (atof(e)*1073741824.0);
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_PREDICT")) {
+        g_predict = atoi(e) != 0;
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_PREDICT_LOG")) {
+        if (e[0]) {
+            g_pred_log = fopen(e, "w");
+            if (!g_pred_log) {
+                TIER_LOG("%s: cannot open predict log '%s'\n", __func__, e);
+            }
+            std::string rpath(e);
+            const auto dot = rpath.rfind('.');
+            if (dot != std::string::npos) {
+                rpath = rpath.substr(0, dot) + ".route" + rpath.substr(dot);
+            } else {
+                rpath += ".route";
+            }
+            g_route_log = fopen(rpath.c_str(), "w");
+            if (!g_route_log) {
+                TIER_LOG("%s: cannot open route trace '%s'\n", __func__, rpath.c_str());
+            }
+        }
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_PREFETCH_MB")) {
+        g_work_budget = (int64_t) (atof(e)*1048576.0);
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_PREFETCH_GB")) {
+        g_poolB_bytes = (size_t) (atof(e)*1073741824.0);
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_PREFETCH_THREADS")) {
+        g_n_workers = std::min(8, std::max(1, atoi(e)));
+    }
+    const bool want_pread = [] {
+        const char * e = getenv("LLAMA_EXPERT_PREAD");
+        return !e || atoi(e) != 0;
+    }();
+
+    bool manual_S = false;
+    if (env_s) {
+        g_S = std::max(0, atoi(env_s));
+        manual_S = (env_s != nullptr);
+    }
+
+    if (const char * e = getenv("LLAMA_EXPERT_TMAX")) {
+        g_tmax = std::max(0, atoi(e));
+    }
+
+    TIER_LOG("%s: adaptive repin: %s warmup=%d interval=%d min_dwell=%d ratio=%.2f\n",
+            __func__,
+            g_adapt ? "on" : "off",
+            g_adapt_warmup,
+            g_adapt_interval,
+            g_adapt_min_dwell,
+            g_adapt_promotion_ratio);
+    TIER_LOG("%s: adaptive cold gate: %s alpha=%.3f thresholds=%.1f/%.1f/%.1f%% intervals=%d/%d/%d/%d\n",
+            __func__, g_adapt_cold_gate ? "on" : "off", g_adapt_cold_ewma_alpha,
+            100.0f*g_adapt_cold_low, 100.0f*g_adapt_cold_mid, 100.0f*g_adapt_cold_high,
+            g_adapt_interval_low, g_adapt_interval_mid, g_adapt_interval_high, g_adapt_interval_urgent);
+    TIER_LOG("%s: layer-balanced residency: %s min_S=%d heat_prior=%.3f%s\n",
+            __func__, g_layer_balance ? "on" : "off", g_layer_min_slots, g_layer_heat_prior,
+            manual_S ? " (manual LLAMA_EXPERT_S disables balancing)" : "");
+
+    // Phase 9: NUMA topology detection and affinity policy
+    if (const char * e = getenv("LLAMA_EXPERT_NUMA_POLICY")) {
+        if (strcmp(e, "none") == 0) {
+            g_numa_policy = LLAMA_CPU_POLICY_NONE;
+        } else if (strcmp(e, "physical") == 0) {
+            g_numa_policy = LLAMA_CPU_POLICY_PHYSICAL;
+        } else if (strcmp(e, "numa_local") == 0) {
+            g_numa_policy = LLAMA_CPU_POLICY_NUMA_LOCAL;
+        } else if (strcmp(e, "numa_bind") == 0) {
+            g_numa_policy = LLAMA_CPU_POLICY_NUMA_BIND;
+        } else {
+            g_numa_policy = LLAMA_CPU_POLICY_NUMA_LOCAL;
+        }
+    }
+    if (const char * e = getenv("LLAMA_EXPERT_NUMA_NODE")) {
+        g_numa_preferred_node = atoi(e);
+    }
+
+    // Initialize NUMA topology
+    if (!g_numa_initialized) {
+        if (llama_cpu_detect_topology(&g_numa_topo) == 0) {
+            llama_cpu_detect_gpu_mapping(&g_numa_topo);
+            g_numa_initialized = true;
+            TIER_LOG("%s: NUMA topology: %d nodes detected\n", __func__, g_numa_topo.n_nodes);
+            for (int i = 0; i < g_numa_topo.n_nodes; i++) {
+                TIER_LOG("%s:   node %d: %d CPUs, %zu MiB memory\n", __func__, i,
+                        g_numa_topo.cpus_per_node[i],
+                        g_numa_topo.mem_per_node[i] / (1024 * 1024));
+            }
+            // Print GPU-to-NUMA mapping
+            for (int i = 0; i < g_numa_topo.n_nodes; i++) {
+                if (g_numa_topo.gpus[i].n_gpus > 0) {
+                    TIER_LOG("%s:   node %d GPUs: ", __func__, i);
+                    for (int j = 0; j < g_numa_topo.gpus[i].n_gpus; j++) {
+                        TIER_LOG("gpu%d ", g_numa_topo.gpus[i].gpu_ids[j]);
+                    }
+                    TIER_LOG("\n");
+                }
+            }
+        } else {
+            TIER_LOG("%s: NUMA topology detection failed, running without NUMA affinity\n", __func__);
+        }
+    }
+
+    const int n_layer  = model.hparams.n_layer();
+    const int n_expert = model.hparams.n_expert;
+
+    if (g_route_log) {
+        tier_resolve_moe_hooks();
+        MOE_ROUTE_HOOK(g_route_log, n_layer);
+    }
+
+    std::vector<std::vector<std::pair<int64_t, int32_t>>> heat;
+    if (env_hot && env_hot[0] && !parse_heat_csv(env_hot, n_layer, heat)) {
+        return;
+    }
+
+    // sidecar persistence: compute fingerprint, set path, load if no HOT override
+    g_fingerprint = compute_fingerprint(model);
+    const std::string mpath = model.path();
+    if (!mpath.empty()) {
+        g_sidecar_path = mpath + ".tier";
+    }
+    if (!env_hot || !env_hot[0]) {
+        const auto sidecar_heat = load_sidecar(model);
+        if (!sidecar_heat.empty()) {
+            heat.resize(n_layer);
+            for (int il = 0; il < n_layer && il < (int) sidecar_heat.size(); il++) {
+                for (int e = 0; e < n_expert && e < (int) sidecar_heat[il].size(); e++) {
+                    if (sidecar_heat[il][e] > 0.0f) {
+                        heat[il].emplace_back((int64_t) sidecar_heat[il][e], e);
+                    }
+                }
+            }
+        }
+    } else {
+        TIER_LOG("%s: LLAMA_EXPERT_HOT set, ignoring sidecar\n", __func__);
+    }
+
+    if (getenv("LLAMA_EXPERT_STATS") || getenv("LLAMA_EXPERT_USAGE")) {
+        atexit(dump_stats);
+    }
+    atexit(save_sidecar);
+
+    // GPU selection is resolved per layer below so mixed backends can coexist.
+
+    // pread demand fetch: init + KAT
+    if (want_pread) {
+        const std::string mpath = model.path();
+        void * mbase = model.mmap_base();
+        const ggml_tensor * kat_w = nullptr;
+        for (int il = 0; il < n_layer && !kat_w; il++) {
+            const llama_layer & l = model.layers[il];
+            for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+                if (w && w->data && ggml_backend_buffer_is_host(w->buffer)) {
+                    kat_w = w;
+                    break;
+                }
+            }
+        }
+        if (mpath.empty()) {
+            TIER_LOG("%s: pread disabled (no model path)\n", __func__);
+            g_pread_disabled = true;
+        } else if (!mbase) {
+            TIER_LOG("%s: pread disabled (no mmap; --no-mmap?)\n", __func__);
+            g_pread_disabled = true;
+        } else if (!kat_w) {
+            TIER_LOG("%s: pread disabled (no host expert weights)\n", __func__);
+            g_pread_disabled = true;
+        } else if (!tier_pread_init(mpath.c_str())) {
+            TIER_LOG("%s: pread disabled (open failed)\n", __func__);
+        } else if (!tier_pread_kat(kat_w->data, (size_t) ((const char *) kat_w->data - (const char *) mbase))) {
+            TIER_LOG("%s: pread disabled (KAT failed)\n", __func__);
+            tier_pread_close();
+        } else {
+            TIER_LOG("%s: pread KAT passed\n", __func__);
+            atexit(tier_pread_close);
+        }
+    }
+
+    // Build one hot tier per GPU that actually owns transformer layers.  With
+    // --split-mode layer this keeps x, LUT and hot expert weights on the same
+    // backend and limits inter-device traffic to the normal layer boundary.
+    std::vector<int> layer_device(n_layer, -1);
+    std::unordered_map<ggml_backend_dev_t, int> device_index;
+    g_device_tiers.clear();
+
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_backend_dev_t layer_dev = model.dev_layer(il);
+        if (!layer_dev || ggml_backend_dev_type(layer_dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        auto it = device_index.find(layer_dev);
+        int di = -1;
+        if (it == device_index.end()) {
+            di = (int) g_device_tiers.size();
+            device_index.emplace(layer_dev, di);
+            device_tier D;
+            D.dev = layer_dev;
+            g_device_tiers.push_back(std::move(D));
+        } else {
+            di = it->second;
+        }
+        layer_device[il] = di;
+        g_device_tiers[di].n_layers++;
+    }
+
+    if (g_device_tiers.empty()) {
+        TIER_LOG("%s: expert tiering disabled (no GPU-owned transformer layers; use --n-gpu-layers all)\n", __func__);
+        return;
+    }
+
+    int n_tensors = 0;
+    std::vector<size_t> layer_slot_bytes(n_layer, 0);
+    std::vector<int>    layer_slots(n_layer, 0);
+    for (int il = 0; il < n_layer; ++il) {
+        const int di = layer_device[il];
+        if (di < 0) {
+            continue; // CPU-owned layers remain entirely cold
+        }
+        const llama_layer & l = model.layers[il];
+        for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+            if (!w || !ggml_backend_buffer_is_host(w->buffer)) {
+                continue;
+            }
+            if (w->ne[3] != 1 || n_expert <= 0 || (int) w->ne[2] != n_expert) {
+                continue;
+            }
+            n_tensors++;
+            g_device_tiers[di].n_tensors++;
+            const size_t expert_slice = ggml_nbytes(w) / n_expert;
+            layer_slot_bytes[il] += expert_slice;
+            g_device_tiers[di].bytes_per_slot += expert_slice;
+        }
+    }
+    if (n_tensors == 0) {
+        TIER_LOG("%s: expert tiering disabled (no host expert weights found; use --cpu-moe)\n", __func__);
+        return;
+    }
+
+    size_t reserve_mb_default = 512;
+    if (const char * e = getenv("LLAMA_EXPERT_VRAM_RESERVE_MB")) {
+        reserve_mb_default = (size_t) std::max(0.0, atof(e));
+    }
+    int active_devices = 0;
+    int max_layer_slots = 0;
+
+    for (size_t di = 0; di < g_device_tiers.size(); ++di) {
+        device_tier & D = g_device_tiers[di];
+        size_t reserve_mb = reserve_mb_default;
+        // Heterogeneous pools need different safety margins. Device-tier index
+        // follows first layer ownership, i.e. the explicit --device pipeline
+        // order when --split-mode layer is used. A per-device override avoids
+        // wasting XTX memory or overcommitting a 16 GiB Vega.
+        const std::string reserve_key = "LLAMA_EXPERT_VRAM_RESERVE_MB_" + std::to_string(di);
+        if (const char * e = getenv(reserve_key.c_str())) {
+            reserve_mb = (size_t) std::max(0.0, atof(e));
+        }
+        const size_t safety_buffer = reserve_mb * 1024ULL * 1024ULL;
+        size_t free_vram = 0, total_vram = 0;
+        ggml_backend_dev_memory(D.dev, &free_vram, &total_vram);
+        const size_t usable_vram = free_vram > safety_buffer ? free_vram - safety_buffer : 0;
+        // Leave a small allocator/metadata guard inside the user reserve. The
+        // greedy planner accounts for hot expert tensors + sentinel slots, but
+        // backend tensor metadata/LUT alignment is backend-specific. 16 MiB is
+        // negligible on H200/XTX yet prevents a plan that lands exactly on the
+        // reported free-byte boundary on smaller Vega/consumer cards.
+        const size_t metadata_guard = 16ULL * 1024ULL * 1024ULL;
+        D.hot_budget = usable_vram > metadata_guard ? usable_vram - metadata_guard : 0;
+        const int afford = D.bytes_per_slot > 0 ? (int) (usable_vram / D.bytes_per_slot) : 0;
+        D.slots = manual_S ? std::min(g_S, afford) : std::min(afford, n_expert);
+        D.slots = std::max(D.slots, 0);
+        D.min_slots = D.slots;
+
+        TIER_LOG("%s: device %zu %s: layers=%d tensors=%d free=%.2f/%.2f GiB reserve=%zu MiB slot=%.2f MiB -> S=%d%s\n",
+                __func__, di, ggml_backend_dev_name(D.dev), D.n_layers, D.n_tensors,
+                (double) free_vram/(1024.0*1024.0*1024.0),
+                (double) total_vram/(1024.0*1024.0*1024.0), reserve_mb,
+                (double) D.bytes_per_slot/(1024.0*1024.0), D.slots,
+                manual_S && D.slots < g_S ? " (clamped)" : "");
+        if (D.slots > 0 && D.n_tensors > 0) {
+            active_devices++;
+            max_layer_slots = std::max(max_layer_slots, D.slots);
+        }
+    }
+    if (active_devices == 0) {
+        TIER_LOG("%s: expert tiering disabled (no device can fit one complete per-layer expert slot)\n", __func__);
+        return;
+    }
+
+    // ---------------------------------------------------------------------
+    // Sidecar-driven variable per-layer hot residency.
+    //
+    // Uniform S is optimal only when every layer has the same routing entropy.
+    // Real traces do not: some layers can cover >99% of routing with far fewer
+    // experts while others remain 10-20% cold at the same S.  Allocate the
+    // exact same per-device VRAM budget by marginal covered heat / byte.
+    //
+    // A sentinel slot is reserved for every non-full-resident layer so async
+    // promotion always has a cold-path destination contract.  Manual S keeps
+    // the old deterministic uniform behavior for debugging/A-B tests.
+    // ---------------------------------------------------------------------
+    bool have_seed_heat = false;
+    for (const auto & h : heat) {
+        if (!h.empty()) {
+            have_seed_heat = true;
+            break;
+        }
+    }
+
+    if (!manual_S && g_layer_balance && have_seed_heat) {
+        struct marginal_slot {
+            double value_per_byte;
+            int il;
+            int rank;
+        };
+        struct marginal_less {
+            bool operator()(const marginal_slot & a, const marginal_slot & b) const {
+                return a.value_per_byte < b.value_per_byte;
+            }
+        };
+
+        std::vector<std::vector<double>> ranked_heat(n_layer);
+        for (int il = 0; il < n_layer; ++il) {
+            if (layer_slot_bytes[il] == 0) {
+                continue;
+            }
+            std::vector<double> score(n_expert, 0.0);
+            double total_heat = 0.0;
+            if (il < (int) heat.size()) {
+                for (const auto & p : heat[il]) {
+                    if (p.second >= 0 && p.second < n_expert && p.first > 0) {
+                        score[p.second] = std::max(score[p.second], (double) p.first);
+                    }
+                }
+            }
+            for (double v : score) {
+                total_heat += v;
+            }
+            // A small prior prevents a historical sidecar from assigning zero
+            // capacity to experts that simply were not observed in its corpus.
+            const double prior = n_expert > 0
+                ? g_layer_heat_prior * (total_heat / (double) n_expert)
+                : 0.0;
+            for (double & v : score) {
+                v += prior;
+            }
+            std::sort(score.begin(), score.end(), std::greater<double>());
+            ranked_heat[il] = std::move(score);
+        }
+
+        for (size_t di = 0; di < g_device_tiers.size(); ++di) {
+            device_tier & D = g_device_tiers[di];
+            if (D.hot_budget == 0 || D.n_layers <= 0) {
+                continue;
+            }
+
+            size_t used = 0;
+            std::vector<int> owned;
+            owned.reserve(D.n_layers);
+            for (int il = 0; il < n_layer; ++il) {
+                if (layer_device[il] == (int) di && layer_slot_bytes[il] > 0) {
+                    owned.push_back(il);
+                }
+            }
+
+            const int floor_s = std::min(std::max(1, g_layer_min_slots), n_expert);
+
+            // Reserve floor slots + one sentinel for each partial layer.
+            bool floor_fits = true;
+            for (int il : owned) {
+                const int sentinel = floor_s < n_expert ? 1 : 0;
+                const size_t cost = (size_t) (floor_s + sentinel) * layer_slot_bytes[il];
+                if (cost > D.hot_budget - std::min(D.hot_budget, used)) {
+                    floor_fits = false;
+                    break;
+                }
+                layer_slots[il] = floor_s;
+                used += cost;
+            }
+
+            if (!floor_fits) {
+                // Extremely small VRAM budget: fall back to the old uniform S
+                // rather than partially starving later layers.
+                used = 0;
+                for (int il : owned) {
+                    layer_slots[il] = D.slots;
+                }
+                TIER_LOG("%s: device %zu %s: layer balancing floor does not fit; using uniform S=%d\n",
+                        __func__, di, ggml_backend_dev_name(D.dev), D.slots);
+                continue;
+            }
+
+            std::priority_queue<marginal_slot, std::vector<marginal_slot>, marginal_less> pq;
+            for (int il : owned) {
+                const int rank = layer_slots[il];
+                if (rank < n_expert && rank < (int) ranked_heat[il].size()) {
+                    pq.push({ ranked_heat[il][rank] / (double) layer_slot_bytes[il], il, rank });
+                }
+            }
+
+            while (!pq.empty()) {
+                const marginal_slot m = pq.top();
+                pq.pop();
+                const int il = m.il;
+                if (m.rank != layer_slots[il] || layer_slots[il] >= n_expert) {
+                    continue;
+                }
+                const size_t cost = layer_slot_bytes[il];
+                if (used + cost > D.hot_budget) {
+                    // This candidate may be too expensive while a smaller one
+                    // could still fit. Scan remaining heap entries instead of
+                    // terminating allocation globally.
+                    continue;
+                }
+                layer_slots[il]++;
+                used += cost;
+                const int next = layer_slots[il];
+                if (next < n_expert && next < (int) ranked_heat[il].size()) {
+                    pq.push({ ranked_heat[il][next] / (double) layer_slot_bytes[il], il, next });
+                }
+            }
+
+            int min_s = n_expert;
+            int max_s = 0;
+            int64_t sum_s = 0;
+            for (int il : owned) {
+                min_s = std::min(min_s, layer_slots[il]);
+                max_s = std::max(max_s, layer_slots[il]);
+                sum_s += layer_slots[il];
+            }
+            D.min_slots = owned.empty() ? 0 : min_s;
+            D.slots = max_s;
+            max_layer_slots = std::max(max_layer_slots, max_s);
+
+            TIER_LOG("%s: device %zu %s: layer-balanced S=%d..%d mean=%.1f budget=%.2f GiB planned=%.2f GiB\n",
+                    __func__, di, ggml_backend_dev_name(D.dev), D.min_slots, D.slots,
+                    owned.empty() ? 0.0 : (double) sum_s/(double) owned.size(),
+                    (double) D.hot_budget/(1ULL << 30), (double) used/(1ULL << 30));
+            for (int il : owned) {
+                TIER_LOG("%s:   layer %d -> device %zu S=%d slot=%.2f MiB\n",
+                        __func__, il, di, layer_slots[il],
+                        (double) layer_slot_bytes[il]/(1024.0*1024.0));
+            }
+        }
+    } else {
+        // Preserve uniform behavior when there is no useful seed or the user
+        // explicitly requested S.
+        for (int il = 0; il < n_layer; ++il) {
+            const int di = layer_device[il];
+            if (di >= 0) {
+                layer_slots[il] = g_device_tiers[di].slots;
+            }
+        }
+    }
+
+    // Keep g_S as the reporting/default ceiling.  Runtime repinning is already
+    // per-layer and uses layer_tier::n_slots, so devices may safely have
+    // different cache capacities.
+    g_S = max_layer_slots;
+    TIER_LOG("%s: page hints: %s; default VRAM reserve: %zu MiB (per-device LLAMA_EXPERT_VRAM_RESERVE_MB_<tier> overrides supported)\n",
+            __func__, g_madvise ? "on" : "off", reserve_mb_default);
+
+    // Stagers are created only after hot-store allocation succeeds. This keeps
+    // staging host buffers / transfer backends from perturbing VRAM sizing and
+    // guarantees every destination tensor already has its final buffer.
+
+    ggml_backend_buffer_type_t buft_cpu = ggml_backend_cpu_buffer_type();
+    struct ggml_init_params ip_cpu = {
+        /*.mem_size   =*/ ggml_tensor_overhead()*3*n_tensors + 1024*1024,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    g_ctx_cpu = ggml_init(ip_cpu);
+    if (!g_ctx_cpu) {
+        TIER_LOG("%s: CPU metadata context allocation failed\n", __func__);
+        return;
+    }
+
+    for (device_tier & D : g_device_tiers) {
+        if (D.slots <= 0 || D.n_tensors <= 0) {
+            continue;
+        }
+        struct ggml_init_params ip_gpu = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*2*D.n_tensors + 1024*1024,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        D.ctx = ggml_init(ip_gpu);
+        if (!D.ctx) {
+            TIER_LOG("%s: metadata context allocation failed on %s; disabling that device\n",
+                    __func__, ggml_backend_dev_name(D.dev));
+            D.slots = 0;
+        }
+    }
+
+    std::vector<int32_t> lut_host(n_expert);
+    std::vector<int32_t> mask_host(n_expert);
+    std::vector<char>    zeros;
+    size_t total_bytes = 0;
+    int64_t hits = 0, total = 0;
+
+    auto select_top = [&](int il, int S, bool count_coverage) {
+        std::vector<int32_t> top;
+        if (S <= 0) {
+            return top;
+        }
+        // FULL_RESIDENT fast path: when all experts fit, use identity layout
+        // (slot i = expert i). This must match the layout assumption in
+        // build_mul_mat_id() where full_resident bypasses the LUT entirely.
+        if (S >= n_expert) {
+            top.resize(n_expert);
+            for (int i = 0; i < n_expert; ++i) top[i] = i;
+            return top;
+        }
+        if (il < (int) heat.size() && !heat[il].empty()) {
+            auto h = heat[il];
+            std::sort(h.begin(), h.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+            int64_t layer_total = 0;
+            for (const auto & p : h) {
+                layer_total += p.first;
+            }
+            for (int i = 0; i < (int) h.size() && i < S; ++i) {
+                top.push_back(h[i].second);
+                if (count_coverage) {
+                    hits += h[i].first;
+                }
+            }
+            if (count_coverage) {
+                total += layer_total;
+            }
+        }
+        if (top.empty() && g_adapt) {
+            for (int i = 0; i < std::min(S, n_expert); ++i) {
+                top.push_back(i);
+            }
+        }
+        return top;
+    };
+
+    // Create each layer's hot tensors in the context belonging to that layer's
+    // assigned GPU.  This is the key mixed CUDA/Vulkan placement rule.
+    for (int il = 0; il < n_layer; ++il) {
+        const int di = layer_device[il];
+        if (di < 0 || g_device_tiers[di].slots <= 0 || !g_device_tiers[di].ctx) {
+            continue;
+        }
+        device_tier & D = g_device_tiers[di];
+        const int S = layer_slots[il];
+        if (S <= 0) {
+            continue;
+        }
+        const llama_layer & l = model.layers[il];
+        const std::vector<int32_t> top = select_top(il, S, true);
+        if (top.empty()) {
+            continue;
+        }
+
+        for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+            if (!w || !ggml_backend_buffer_is_host(w->buffer)) {
+                continue;
+            }
+            if (w->ne[3] != 1 || (int) w->ne[2] != n_expert) {
+                continue;
+            }
+            store s;
+            const bool full_resident = (int) top.size() >= n_expert;
+            const int alloc_slots = full_resident
+                ? n_expert
+                : (g_adapt ? S + 1 : (int) top.size() + 1);
+            s.w_hot = ggml_new_tensor_3d(D.ctx, w->type, w->ne[0], w->ne[1], alloc_slots);
+            s.lut = ggml_new_tensor_2d(D.ctx, GGML_TYPE_I32, 1, n_expert);
+            s.mask = ggml_new_tensor_1d(g_ctx_cpu, GGML_TYPE_I32, n_expert);
+            s.counts = ggml_new_tensor_1d(g_ctx_cpu, GGML_TYPE_I32, n_expert + 1);
+            s.il = il;
+            s.device_index = di;
+            s.is_down = (w == l.ffn_down_exps);
+            s.poolable = w->data && model.weights_discardable(w->data);
+            s.discardable = g_madvise && s.poolable;
+            s.ptrs = g_pool_bytes > 0 ? ggml_new_tensor_1d(g_ctx_cpu, GGML_TYPE_I64, n_expert) : nullptr;
+            ggml_set_name(s.w_hot, (std::string(w->name) + ".hot").c_str());
+            g_stores[w] = s;
+            D.allocated_bytes += ggml_nbytes(s.w_hot) + ggml_nbytes(s.lut);
+        }
+    }
+
+    // Allocate each accelerator context independently. A failure disables only
+    // that device's tier; other GPUs remain usable.
+    for (size_t di = 0; di < g_device_tiers.size(); ++di) {
+        device_tier & D = g_device_tiers[di];
+        if (D.slots <= 0 || !D.ctx) {
+            continue;
+        }
+        D.buffer = ggml_backend_alloc_ctx_tensors_from_buft(D.ctx, ggml_backend_dev_buffer_type(D.dev));
+        if (!D.buffer) {
+            TIER_LOG("%s: hot-tier allocation failed on %s; disabling that device only\n",
+                    __func__, ggml_backend_dev_name(D.dev));
+            D.slots = 0;
+            for (auto it = g_stores.begin(); it != g_stores.end();) {
+                if (it->second.device_index == (int) di) {
+                    it = g_stores.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            continue;
+        }
+        ggml_backend_buffer_set_usage(D.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        total_bytes += D.allocated_bytes;
+    }
+
+    ggml_backend_buffer_t buf_cpu = ggml_backend_alloc_ctx_tensors_from_buft(g_ctx_cpu, buft_cpu);
+    if (!buf_cpu) {
+        TIER_LOG("%s: CPU metadata allocation failed; disabling expert tiering\n", __func__);
+        g_stores.clear();
+        return;
+    }
+    ggml_backend_buffer_set_usage(buf_cpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // Populate each per-device cache and build the existing per-layer runtime
+    // structures. Dynamic repinning remains unchanged and operates on each
+    // store's backend-local tensors.
+    g_layers.resize(n_layer);
+    for (int il = 0; il < n_layer; ++il) {
+        const int di = layer_device[il];
+        if (di < 0 || g_device_tiers[di].slots <= 0) {
+            continue;
+        }
+        const int S = layer_slots[il];
+        if (S <= 0) {
+            continue;
+        }
+        const llama_layer & l = model.layers[il];
+        const std::vector<int32_t> top = select_top(il, S, false);
+        if (top.empty()) {
+            continue;
+        }
+
+        std::fill(lut_host.begin(), lut_host.end(), (int32_t) top.size());
+        std::fill(mask_host.begin(), mask_host.end(), 1);
+        for (int s = 0; s < (int) top.size(); ++s) {
+            lut_host[top[s]] = s;
+            mask_host[top[s]] = 0;
+        }
+
+        for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+            auto it = g_stores.find(w);
+            if (it == g_stores.end()) {
+                continue;
+            }
+            store & s = it->second;
+            const size_t slice = ggml_nbytes(w) / n_expert;
+            ggml_backend_tensor_set(s.lut, lut_host.data(), 0, n_expert*sizeof(int32_t));
+            ggml_backend_tensor_set(s.mask, mask_host.data(), 0, n_expert*sizeof(int32_t));
+            if (s.ptrs) {
+                for (int e = 0; e < n_expert; ++e) {
+                    ((int64_t *) s.ptrs->data)[e] = (int64_t) (uintptr_t) ((const char *) w->data + slice*e);
+                }
+            }
+            if (zeros.size() < slice) {
+                zeros.assign(slice, 0);
+            }
+            if (s.w_hot && s.w_hot->buffer) {
+                // Zero the sentinel slot only when not full-resident.
+                // FULL_RESIDENT has no sentinel; alloc_slots == n_expert == top.size().
+                const bool full_resident = (int) top.size() >= n_expert;
+                if (!full_resident) {
+                    ggml_backend_tensor_set(s.w_hot, zeros.data(), slice*top.size(), slice);
+                }
+                for (int sl = 0; sl < (int) top.size(); ++sl) {
+                    const void * src_ptr = w->data ? (const char *) w->data + slice*top[sl] : zeros.data();
+                    ggml_backend_tensor_set(s.w_hot, src_ptr, slice*sl, slice);
+                    if (s.discardable && w->data) {
+                        tier_madvise(src_ptr, slice, true);
+                    }
+                }
+            }
+        }
+
+        layer_tier L;
+        L.il = il;
+        L.n_expert = n_expert;
+
+        // FULL_RESIDENT fast path: when all experts are hot, use identity layout
+        // (slot i = expert i), no sentinel, no cold path, no adaptation overhead.
+        // This is the optimal path for Qwen3.6-35B-A3B with S=256 (N=256 experts).
+        const bool all_experts_hot = (int) top.size() >= n_expert;
+        L.full_resident = all_experts_hot;
+
+        if (L.full_resident) {
+            // Identity layout: slot i holds expert i
+            L.sentinel = -1; // no sentinel needed
+            L.n_slots = n_expert;
+            L.slot_expert.resize(n_expert);
+            L.dwell.assign(n_expert, 0);
+            L.lut_host.resize(n_expert);
+            for (int e = 0; e < n_expert; ++e) {
+                L.slot_expert[e] = e;
+                L.lut_host[e] = e; // identity mapping
+            }
+            // All experts are hot, mask is all zeros
+            for (int e = 0; e < n_expert; ++e) {
+                mask_host[e] = 0;
+            }
+        } else {
+            L.sentinel = (int) top.size();
+            L.n_slots = g_adapt ? S + 1 : (int) top.size() + 1;
+            L.slot_expert.assign(L.n_slots, -1);
+            L.dwell.assign(L.n_slots, 0);
+            L.lut_host = lut_host;
+        }
+
+        L.score.assign(n_expert, 0.0f);
+        L.cum.assign(n_expert, 0);
+        L.jlens.assign(n_expert, 0.0f); // 0.0 = unknown; JLens will fill if available
+        L.cum_prefill.assign(n_expert, 0);
+        L.cum_decode.assign(n_expert, 0);
+        L.slot_state.assign(L.n_slots, 0); // all probationary initially
+        if (il < (int) heat.size()) {
+            for (const auto & p : heat[il]) {
+                L.cum[p.second] = (uint64_t) p.first;
+                L.score[p.second] = (float) p.first;
+            }
+        }
+        for (int s = 0; s < (int) top.size(); ++s) {
+            L.slot_expert[s] = top[s];
+        }
+        for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+            auto it = g_stores.find(w);
+            if (it == g_stores.end()) {
+                continue;
+            }
+            memset(it->second.counts->data, 0, (n_expert + 1)*sizeof(int32_t));
+            L.ws.push_back({w, &it->second});
+            if (it->second.is_down) {
+                L.sd = &it->second;
+            }
+        }
+        if (!L.ws.empty()) {
+            g_layers[il] = std::move(L);
+        }
+    }
+
+    // Create one backend-neutral destination-bound stager per physical device
+    // after hot-store buffers exist, then attach each layer by its store's
+    // device tier. Two host slots per GPU provide a bounded double buffer.
+    g_device_stagers.assign(g_device_tiers.size(), nullptr);
+    if (g_adapt && g_async_promote) {
+        for (size_t di = 0; di < g_device_tiers.size(); ++di) {
+            device_tier & D = g_device_tiers[di];
+            if (D.slots <= 0 || D.n_tensors <= 0 || !D.dev || !D.buffer) {
+                continue;
+            }
+            g_device_stagers[di] = create_stager_for_device(D.dev, D.bytes_per_slot, 2);
+            TIER_LOG("%s: device %zu %s: destination-bound async promotion %s (slot %.2f MiB)\n",
+                    __func__, di, ggml_backend_dev_name(D.dev),
+                    g_device_stagers[di] ? "enabled" : "unavailable; synchronous fallback",
+                    (double) D.bytes_per_slot/(1024.0*1024.0));
+        }
+        for (auto & L : g_layers) {
+            if (L.ws.empty()) {
+                continue;
+            }
+            const int di = L.ws.front().second->device_index;
+            if (di >= 0 && di < (int) g_device_stagers.size()) {
+                L.stager = g_device_stagers[(size_t) di];
+            }
+        }
+        atexit(cleanup_stagers);
+    } else {
+        TIER_LOG("%s: destination-bound async promotion %s\n", __func__,
+                g_adapt ? "disabled by LLAMA_EXPERT_ASYNC_PROMOTE=0" : "not needed (ADAPT=0)");
+    }
+
+    // RAM pool: one block per layer; slot = one expert across all its tensors
+    if (g_pool_bytes > 0) {
+        int n_pool_layers = 0;
+        for (auto & L : g_layers) {
+            if (L.sd && L.sd->poolable) {
+                n_pool_layers++;
+            }
+        }
+        for (auto & L : g_layers) {
+            if (!L.sd || !L.sd->poolable || n_pool_layers == 0) {
+                continue;
+            }
+            size_t slot = 0;
+            for (auto & kv : L.ws) {
+                kv.second->pool_off = slot;
+                slot += pool_align(ggml_nbytes(kv.first)/L.n_expert);
+            }
+            L.pool_slot_bytes = slot;
+            const size_t per_layer = g_pool_bytes/(size_t) n_pool_layers;
+            L.n_pool_slots = slot > 0 ? (int) (per_layer/slot) : 0;
+            if (L.n_pool_slots <= 0) {
+                continue;
+            }
+            const size_t bytes = (size_t) L.n_pool_slots*slot;
+            // Phase 9: NUMA-local allocation for pool memory
+            const int numa_node = tier_get_layer_numa_node(L.il, n_layer);
+            L.pool = (char *) tier_numa_alloc(POOL_ALIGN, bytes, numa_node);
+            if (!L.pool) {
+                TIER_LOG("%s: pool alloc failed for layer %d (%zu MiB)\n", __func__, L.il, bytes >> 20);
+                L.n_pool_slots = 0;
+                continue;
+            }
+            g_pool_alloc += bytes;
+            L.pool_slot_expert.assign(L.n_pool_slots, -1);
+            L.pool_dwell.assign(L.n_pool_slots, 0);
+            L.pool_slot_state.reset(new std::atomic<int32_t>[L.n_pool_slots]);
+            for (int k = 0; k < L.n_pool_slots; k++) {
+                L.pool_slot_state[k].store(0, std::memory_order_relaxed);
+            }
+            L.pool_lut.reset(new std::atomic<int32_t>[L.n_expert]);
+            for (int e = 0; e < L.n_expert; e++) {
+                L.pool_lut[e].store(-1, std::memory_order_relaxed);
+            }
+            if (!heat.empty()) {
+                // seed: hottest cold experts by score
+                std::vector<int32_t> cold;
+                for (int e = 0; e < L.n_expert; e++) {
+                    if (L.lut_host[e] == L.sentinel) {
+                        cold.push_back(e);
+                    }
+                }
+                std::sort(cold.begin(), cold.end(), [&](int32_t a, int32_t b) {
+                    return L.score[a] != L.score[b] ? L.score[a] > L.score[b] : a < b;
+                });
+                for (int k = 0; k < L.n_pool_slots && k < (int) cold.size(); k++) {
+                    pool_fill(L, k, cold[k]);
+                }
+            }
+        }
+        TIER_LOG("%s: expert pool: %.2f GiB over %d layers\n",
+                __func__, (double) g_pool_alloc/(double) (1 << 30), n_pool_layers);
+    }
+
+    // pread staging ring (LLAMA_EXPERT_PREAD): bounded, page-aligned, owned
+    // by the cold path; sized to hold one token's routed experts of the
+    // widest layer. requires the ptrs path (LLAMA_EXPERT_RAMPOOL > 0).
+    if (want_pread && !g_pread_disabled) {
+        if (g_pool_bytes == 0) {
+            TIER_LOG("%s: pread ring disabled (needs LLAMA_EXPERT_RAMPOOL > 0)\n", __func__);
+        } else {
+            g_stage_fail_test = [] {
+                const char * e = getenv("LLAMA_EXPERT_PREAD_FAIL");
+                return e && atoi(e) != 0;
+            }();
+            size_t max_slot = 0;
+            for (auto & L : g_layers) {
+                if (L.sd && L.sd->poolable && L.pool_slot_bytes > 0) {
+                    max_slot = std::max(max_slot, L.pool_slot_bytes);
+                }
+            }
+            const size_t page = 4096;
+            g_stage_stride = max_slot > 0 ? (max_slot + page - 1) & ~(page - 1) : 0;
+            size_t ring_bytes = (size_t) model.hparams.n_expert_used*g_stage_stride;
+            if (const char * e = getenv("LLAMA_EXPERT_PREAD_RING_MB")) {
+                ring_bytes = (size_t) (atof(e)*1048576.0);
+            }
+            g_stage_n = g_stage_stride > 0 ? (int) std::max((size_t) 1, ring_bytes/g_stage_stride) : 0;
+            // single-file guard: every poolable tensor must lie in the first
+            // file mapping; sharded models disable the ring
+            const char * mbase = (const char *) model.mmap_base();
+            const size_t msize = model.mmap_size();
+            if (g_stage_n > 0 && (!mbase || msize == 0)) {
+                g_stage_n = 0;
+            }
+            for (const auto & L : g_layers) {
+                if (g_stage_n == 0) {
+                    break;
+                }
+                if (!L.sd || !L.sd->poolable || L.pool_slot_bytes == 0) {
+                    continue;
+                }
+                for (const auto & kv : L.ws) {
+                    const char * d = (const char *) kv.first->data;
+                    if (d < mbase || (size_t) (d - mbase) + ggml_nbytes(kv.first) > msize) {
+                        g_stage_n = 0;
+                        TIER_LOG("%s: pread ring disabled (tensor outside first file mapping - sharded?)\n", __func__);
+                        break;
+                    }
+                }
+            }
+            if (g_stage_n > 0) {
+#if defined(_WIN32)
+                g_stage_base = (char *) _aligned_malloc((size_t) g_stage_n*g_stage_stride, page);
+#else
+                void * p = nullptr;
+                if (posix_memalign(&p, page, (size_t) g_stage_n*g_stage_stride) != 0) {
+                    p = nullptr;
+                }
+                g_stage_base = (char *) p;
+#endif
+                if (!g_stage_base) {
+                    TIER_LOG("%s: pread ring alloc failed (%d x %.2f MiB)\n", __func__,
+                            g_stage_n, (double) g_stage_stride/(1024.0*1024.0));
+                    g_stage_n = 0;
+                } else {
+                    g_stage_word.reset(new std::atomic<uint64_t>[g_stage_n]);
+                    for (int k = 0; k < g_stage_n; k++) {
+                        g_stage_word[k].store(0, std::memory_order_relaxed);
+                    }
+                    g_stage_mmap = mbase;
+                    for (auto & L : g_layers) {
+                        if (!L.sd || !L.sd->poolable || L.pool_slot_bytes == 0) {
+                            continue;
+                        }
+                        for (auto & kv : L.ws) {
+                            store & st = *kv.second;
+                            if (!st.ptrs || !st.ptrs->data) {
+                                continue;
+                            }
+                            g_stage_ix[st.ptrs->data] = stage_ctx{ L.il, (int64_t) st.pool_off,
+                                    (const char *) kv.first->data, (int64_t) (ggml_nbytes(kv.first)/L.n_expert) };
+                        }
+                    }
+                    tier_resolve_moe_hooks();
+                    MOE_FETCH_HOOK(stage_fetch);
+                    TIER_LOG("%s: pread ring: %d slots x %.2f MiB%s\n", __func__,
+                            g_stage_n, (double) g_stage_stride/(1024.0*1024.0),
+                            g_stage_fail_test ? " (FAIL-TEST)" : "");
+                }
+            }
+        }
+    }
+
+    // spec pool (LLAMA_EXPERT_PREFETCH_GB): worker-only, probe-served; slots
+    // reuse the pool-A layout (pool_slot_bytes, per-store pool_off)
+    if (g_predict && g_poolB_bytes > 0) {
+        int n_pool_layers = 0;
+        for (auto & L : g_layers) {
+            if (L.sd && L.sd->poolable) {
+                n_pool_layers++;
+            }
+        }
+        for (auto & L : g_layers) {
+            if (!L.sd || !L.sd->poolable || n_pool_layers == 0) {
+                continue;
+            }
+            const size_t per_layer = g_poolB_bytes/(size_t) n_pool_layers;
+            L.n_slotsB = L.pool_slot_bytes > 0 ? (int) (per_layer/L.pool_slot_bytes) : 0;
+            if (L.n_slotsB <= 0) {
+                continue;
+            }
+            const size_t bytes = (size_t) L.n_slotsB*L.pool_slot_bytes;
+            // Phase 9: NUMA-local allocation for spec pool memory
+            const int numa_node = tier_get_layer_numa_node(L.il, n_layer);
+            L.poolB = (char *) tier_numa_alloc(POOL_ALIGN, bytes, numa_node);
+            if (!L.poolB) {
+                TIER_LOG("%s: spec pool alloc failed for layer %d (%zu MiB)\n", __func__, L.il, bytes >> 20);
+                L.n_slotsB = 0;
+                continue;
+            }
+            g_poolB_alloc += bytes;
+            L.ownersB.assign(L.n_slotsB, -1);
+            L.stateB.reset(new std::atomic<int32_t>[L.n_slotsB]);
+            for (int k = 0; k < L.n_slotsB; k++) {
+                L.stateB[k].store(0, std::memory_order_relaxed);
+            }
+            L.lutB.reset(new std::atomic<int32_t>[L.n_expert]);
+            for (int e = 0; e < L.n_expert; e++) {
+                L.lutB[e].store(-1, std::memory_order_relaxed);
+            }
+            L.lastB.reset(new std::atomic<int64_t>[L.n_slotsB]);
+            for (int k = 0; k < L.n_slotsB; k++) {
+                L.lastB[k].store(0, std::memory_order_relaxed);
+            }
+        }
+        TIER_LOG("%s: spec pool: %.2f GiB over %d layers (%d threads)\n",
+                __func__, (double) g_poolB_alloc/(double) (1 << 30), n_pool_layers, g_n_workers);
+    }
+    TIER_LOG("%s: expert tiering on: %zu device(s), up to %d hot experts/layer, %zu tensors, %.2f GiB pinned, seed coverage %.1f%%\n",
+            __func__, g_device_tiers.size(), g_S, g_stores.size(),
+            (double) total_bytes/(1ULL << 30), total > 0 ? 100.0*hits/total : 0.0);
+    for (size_t di = 0; di < g_device_tiers.size(); ++di) {
+        const device_tier & D = g_device_tiers[di];
+        if (D.slots > 0 && D.buffer) {
+            TIER_LOG("%s:   device %zu %s: S=%d..%d, layers=%d, hot allocation=%.2f GiB\n",
+                    __func__, di, ggml_backend_dev_name(D.dev), D.min_slots, D.slots, D.n_layers,
+                    (double) D.allocated_bytes/(1ULL << 30));
+        }
+    }
+
+    pred_init(model);
+}
+
+ggml_tensor * build_mul_mat_id(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, ggml_tensor * ids) {
+    auto it = g_stores.find(w);
+    if (it == g_stores.end()) {
+        return ggml_mul_mat_id(ctx, w, x, ids);
+    }
+
+    const store & s = it->second;
+    const layer_tier & L = g_layers[s.il];
+
+    // CRITICAL CORRECTNESS FIX: large-batch guard BEFORE FULL_RESIDENT.
+    // Large prefill batches must use the original model tensor path to avoid
+    // potential numerical issues with IQ4_XS quantization on large batched
+    // MoE operations. This was the primary suspect for degenerate agent output
+    // (coherent but wrong tool-call trajectory) during long prompts on A3B.
+    // Decode batches (ids->ne[1] <= g_tmax) still use FULL_RESIDENT for performance.
+    if (ids->ne[1] > (int64_t) g_tmax) {
+        return ggml_mul_mat_id(ctx, w, x, ids);
+    }
+
+    // FULL_RESIDENT fast path: all experts on GPU, identity layout.
+    // No LUT get_rows, no sentinel, no cold path. Direct MUL_MAT_ID with ids.
+    // Only used for decode-sized batches after large-batch guard above.
+    if (L.full_resident) {
+        return ggml_mul_mat_id(ctx, s.w_hot, x, ids);
+    }
+
+    // Partial-resident path: use LUT to map expert ids to hot slots,
+    // add cold experts from CPU if needed.
+
+    // get_rows wants matching trailing dims, so flatten ids to 1d first
+    ggml_tensor * ids_flat = ggml_reshape_1d(ctx, ggml_cont(ctx, ids), ids->ne[0]*ids->ne[1]);
+    ggml_tensor * hot_flat = ggml_get_rows(ctx, s.lut, ids_flat); // [1, n_used*n_tokens]
+    ggml_tensor * ids_hot  = ggml_reshape_2d(ctx, hot_flat, ids->ne[0], ids->ne[1]);
+    ggml_tensor * hot      = ggml_mul_mat_id(ctx, s.w_hot, x, ids_hot);    // GPU
+
+    if (g_hot_only) {
+        return hot;
+    }
+
+    ggml_tensor * cold     = ggml_mul_mat_id_cold(ctx, w, x, ids, s.mask, s.ptrs); // CPU
+
+    return ggml_add(ctx, hot, cold);
+}
+
+bool begin_moe_cold(bool eligible,
+        ggml_tensor * gate_w, ggml_tensor * up_w, ggml_tensor * down_w,
+        ggml_tensor * ids) {
+    g_hot_only = false;
+    if (!eligible || g_stores.empty()) {
+        return false;
+    }
+    // FULL_RESIDENT layers skip cold/count machinery entirely
+    auto ig = g_stores.find(gate_w);
+    if (ig != g_stores.end() && g_layers[ig->second.il].full_resident) {
+        return false;
+    }
+    auto iu = g_stores.find(up_w);
+    auto id = g_stores.find(down_w);
+    if (ig == g_stores.end() || iu == g_stores.end() || id == g_stores.end() ||
+        ids->ne[1] > (int64_t) g_tmax) {
+        return false;
+    }
+    g_hot_only = true;
+    return true;
+}
+
+ggml_tensor * end_moe_cold(ggml_context * ctx,
+        ggml_tensor * gate_w, ggml_tensor * up_w, ggml_tensor * down_w,
+        ggml_tensor * x, ggml_tensor * ids) {
+    if (!g_hot_only) {
+        return nullptr;
+    }
+    store & sd = g_stores[down_w];
+    return ggml_moe_cold(ctx, gate_w, up_w, down_w, x, ids, sd.mask, sd.counts,
+            g_stores[gate_w].ptrs, g_stores[up_w].ptrs, sd.ptrs);
+}
+
+ggml_tensor * build_moe_count(ggml_context * ctx, ggml_tensor * down_w, ggml_tensor * ids) {
+    // prompt-sized batches skip the fused path; harvest router decisions anyway
+    if (g_hot_only || g_stores.empty()) {
+        return nullptr;
+    }
+    auto it = g_stores.find(down_w);
+    if (it == g_stores.end() || ids->ne[1] <= (int64_t) g_tmax) {
+        return nullptr;
+    }
+    // FULL_RESIDENT layers skip count machinery entirely
+    if (g_layers[it->second.il].full_resident) {
+        return nullptr;
+    }
+    return ggml_moe_count(ctx, ids, it->second.counts);
+}
+
+// ============================================================================
+// llama_expert_stager integration
+// ============================================================================
+//
+// Integration of the C-style stager interface from llama-expert-stager.h.
+// Stagers are created per device tier during init() and used in pool_fill()
+// to trigger async GPU staging after CPU pool fill.
+
+// Helper: create a stager for a device tier.
+// Returns nullptr if the backend type is not supported.
+static llama_expert_stager * create_stager_for_device(
+    ggml_backend_dev_t dev,
+    size_t max_slot_bytes,
+    int max_slots)
+{
+    if (!dev) return nullptr;
+
+    // Use the factory function from llama-expert-stager.cpp.
+    return llama_expert_stager_create_from_device(dev, max_slot_bytes, max_slots);
+}
+
+// Pack one expert across this layer's tiered tensors into an acquired pinned
+// host slot, then submit destination-bound async copies directly into the real
+// w_hot[hot_slot] regions. No residency metadata is published here.
+static bool stage_expert_to_gpu(layer_tier & L, int hot_slot, int expert) {
+    if (!L.stager || hot_slot < 0 || expert < 0 || expert >= L.n_expert) {
+        return false;
+    }
+
+    const llama_expert_stager_slot_id slot_id = llama_expert_stager_acquire_slot(L.stager);
+    if (slot_id < 0) {
+        g_async_busy++;
+        return false;
+    }
+
+    auto * host_ptr = (unsigned char *) llama_expert_stager_get_host_ptr(L.stager, slot_id);
+    if (!host_ptr) {
+        llama_expert_stager_release_slot(L.stager, slot_id);
+        g_async_submit_fail++;
+        return false;
+    }
+
+    std::vector<llama_expert_stager_copy> copies;
+    copies.reserve(L.ws.size());
+    size_t packed_offset = 0;
+
+    for (auto & kv : L.ws) {
+        const ggml_tensor * w = kv.first;
+        store & st = *kv.second;
+        if (!w || !st.w_hot) {
+            llama_expert_stager_release_slot(L.stager, slot_id);
+            g_async_submit_fail++;
+            return false;
+        }
+
+        const size_t slice = ggml_nbytes(w) / L.n_expert;
+        if (packed_offset > llama_expert_stager_get_max_slot_bytes(L.stager) ||
+            slice > llama_expert_stager_get_max_slot_bytes(L.stager) - packed_offset) {
+            llama_expert_stager_release_slot(L.stager, slot_id);
+            g_async_submit_fail++;
+            return false;
+        }
+
+        const char * src = st.ptrs
+            ? (const char *) (uintptr_t) ((const int64_t *) st.ptrs->data)[expert]
+            : (const char *) w->data + slice*(size_t) expert;
+        if (!src) {
+            llama_expert_stager_release_slot(L.stager, slot_id);
+            g_async_submit_fail++;
+            return false;
+        }
+
+        // CPU/mmap -> pinned host copy is intentionally synchronous and bounded
+        // to one expert. The expensive PCIe/device transfer is asynchronous.
+        memcpy(host_ptr + packed_offset, src, slice);
+
+        llama_expert_stager_copy c{};
+        c.dst = st.w_hot;
+        c.src_offset = packed_offset;
+        c.dst_offset = slice*(size_t) hot_slot;
+        c.size = slice;
+        copies.push_back(c);
+
+        // mmap pages are no longer needed once bytes have reached pinned host.
+        if (st.discardable) {
+            tier_madvise((const char *) w->data + slice*(size_t) expert, slice, true);
+        }
+
+        packed_offset += slice;
+    }
+
+    if (copies.empty()) {
+        llama_expert_stager_release_slot(L.stager, slot_id);
+        g_async_submit_fail++;
+        return false;
+    }
+
+    const int rc = llama_expert_stager_submit_copies(
+        L.stager, slot_id, copies.data(), copies.size());
+    if (rc != 0) {
+        llama_expert_stager_release_slot(L.stager, slot_id);
+        g_async_submit_fail++;
+        return false;
+    }
+
+    // Transport is now in flight; expert-tier records the transaction but does
+    // not publish it. The caller fills expert_old after this returns true.
+    L.pending.active = true;
+    L.pending.slot = hot_slot;
+    L.pending.expert_new = expert;
+    L.pending.expert_old = -1;
+    L.pending.stage_slot = slot_id;
+
+    g_async_submit++;
+    return true;
+}
+
+// Helper: clean up all stagers.
+static void cleanup_stagers() {
+    for (auto * stager : g_device_stagers) {
+        if (stager) {
+            llama_expert_stager_free(stager);
+        }
+    }
+    g_device_stagers.clear();
+
+    // Layer stager pointers are borrowed aliases of g_device_stagers. Never
+    // free them a second time. On process/model teardown there is no reason to
+    // publish a transaction that completed while shutdown was in progress.
+    for (auto & L : g_layers) {
+        L.stager = nullptr;
+        L.pending = {};
+    }
+}
+
+// ============================================================================
+// Runtime state machine implementation (PHASE 7)
+// ============================================================================
+
+void llama_expert_tier_set_runtime_state(llama_runtime_state state) {
+    switch (state) {
+        case LLAMA_RUNTIME_IDLE:
+            g_runtime_state = RUNTIME_IDLE;
+            break;
+        case LLAMA_RUNTIME_PREFILL:
+            g_runtime_state = RUNTIME_PREFILL;
+            break;
+        case LLAMA_RUNTIME_TRANSITION:
+            g_runtime_state = RUNTIME_TRANSITION;
+            break;
+        case LLAMA_RUNTIME_DECODE:
+            g_runtime_state = RUNTIME_DECODE;
+            break;
+    }
+    TIER_LOG("[expert-tier] runtime state -> %s\n",
+        state == LLAMA_RUNTIME_PREFILL ? "PREFILL" :
+        state == LLAMA_RUNTIME_TRANSITION ? "TRANSITION" :
+        state == LLAMA_RUNTIME_DECODE ? "DECODE" : "IDLE");
+}
+
+llama_runtime_state llama_expert_tier_get_runtime_state() {
+    switch (g_runtime_state) {
+        case RUNTIME_IDLE: return LLAMA_RUNTIME_IDLE;
+        case RUNTIME_PREFILL: return LLAMA_RUNTIME_PREFILL;
+        case RUNTIME_TRANSITION: return LLAMA_RUNTIME_TRANSITION;
+        case RUNTIME_DECODE: return LLAMA_RUNTIME_DECODE;
+    }
+    return LLAMA_RUNTIME_IDLE;
+}
+
+void llama_expert_tier_set_prefill_profile(const llama_runtime_memory_profile & profile) {
+    g_prefill_profile.expert_cache_budget_per_device = profile.expert_cache_budget_per_device;
+    g_prefill_profile.graph_scratch_budget_per_device = profile.graph_scratch_budget_per_device;
+    g_prefill_profile.kv_budget = profile.kv_budget;
+    g_prefill_profile.staging_budget = profile.staging_budget;
+    g_prefill_profile.cpu_moe_count = profile.cpu_moe_count;
+    g_prefill_profile.batch = profile.batch;
+    g_prefill_profile.ubatch = profile.ubatch;
+    g_prefill_profile.threads = profile.threads;
+    g_prefill_profile.threads_batch = profile.threads_batch;
+    TIER_LOG("[expert-tier] prefill profile set: cache=%zu scratch=%zu kv=%zu staging=%zu cpu_moe=%d batch=%d ubatch=%d\n",
+        g_prefill_profile.expert_cache_budget_per_device,
+        g_prefill_profile.graph_scratch_budget_per_device,
+        g_prefill_profile.kv_budget,
+        g_prefill_profile.staging_budget,
+        g_prefill_profile.cpu_moe_count,
+        g_prefill_profile.batch,
+        g_prefill_profile.ubatch);
+}
+
+void llama_expert_tier_set_decode_profile(const llama_runtime_memory_profile & profile) {
+    g_decode_profile.expert_cache_budget_per_device = profile.expert_cache_budget_per_device;
+    g_decode_profile.graph_scratch_budget_per_device = profile.graph_scratch_budget_per_device;
+    g_decode_profile.kv_budget = profile.kv_budget;
+    g_decode_profile.staging_budget = profile.staging_budget;
+    g_decode_profile.cpu_moe_count = profile.cpu_moe_count;
+    g_decode_profile.batch = profile.batch;
+    g_decode_profile.ubatch = profile.ubatch;
+    g_decode_profile.threads = profile.threads;
+    g_decode_profile.threads_batch = profile.threads_batch;
+    TIER_LOG("[expert-tier] decode profile set: cache=%zu scratch=%zu kv=%zu staging=%zu cpu_moe=%d batch=%d ubatch=%d\n",
+        g_decode_profile.expert_cache_budget_per_device,
+        g_decode_profile.graph_scratch_budget_per_device,
+        g_decode_profile.kv_budget,
+        g_decode_profile.staging_budget,
+        g_decode_profile.cpu_moe_count,
+        g_decode_profile.batch,
+        g_decode_profile.ubatch);
+}
+
+llama_runtime_memory_profile llama_expert_tier_get_prefill_profile() {
+    llama_runtime_memory_profile p;
+    p.expert_cache_budget_per_device = g_prefill_profile.expert_cache_budget_per_device;
+    p.graph_scratch_budget_per_device = g_prefill_profile.graph_scratch_budget_per_device;
+    p.kv_budget = g_prefill_profile.kv_budget;
+    p.staging_budget = g_prefill_profile.staging_budget;
+    p.cpu_moe_count = g_prefill_profile.cpu_moe_count;
+    p.batch = g_prefill_profile.batch;
+    p.ubatch = g_prefill_profile.ubatch;
+    p.threads = g_prefill_profile.threads;
+    p.threads_batch = g_prefill_profile.threads_batch;
+    return p;
+}
+
+llama_runtime_memory_profile llama_expert_tier_get_decode_profile() {
+    llama_runtime_memory_profile p;
+    p.expert_cache_budget_per_device = g_decode_profile.expert_cache_budget_per_device;
+    p.graph_scratch_budget_per_device = g_decode_profile.graph_scratch_budget_per_device;
+    p.kv_budget = g_decode_profile.kv_budget;
+    p.staging_budget = g_decode_profile.staging_budget;
+    p.cpu_moe_count = g_decode_profile.cpu_moe_count;
+    p.batch = g_decode_profile.batch;
+    p.ubatch = g_decode_profile.ubatch;
+    p.threads = g_decode_profile.threads;
+    p.threads_batch = g_decode_profile.threads_batch;
+    return p;
+}
+
+bool llama_expert_tier_transition_prefill_to_decode() {
+    if (g_runtime_state != RUNTIME_PREFILL && g_runtime_state != RUNTIME_TRANSITION) {
+        TIER_LOG("[expert-tier] transition_prefill_to_decode: not in PREFILL or TRANSITION state (current=%d)\n", g_runtime_state);
+        return false;
+    }
+
+    g_runtime_state = RUNTIME_TRANSITION;
+    TIER_LOG("[expert-tier] transitioning from PREFILL to DECODE (in-place reprioritization)\n");
+
+    // In-place reprioritization: adjust slot states based on decode profile
+    // Protected slots that have high decode_heat are preserved
+    // Probationary slots with only prefill_heat are candidates for eviction
+    for (auto & L : g_layers) {
+        for (int k = 0; k < L.n_slots; k++) {
+            int e = L.pool_slot_expert[k];
+            if (e < 0) continue;
+
+            // If slot is probationary and expert was mostly used during prefill,
+            // mark it as eviction candidate
+            if (L.slot_state[k] == 0 && e < (int)L.cum_prefill.size() && e < (int)L.cum_decode.size()) {
+                uint64_t prefill = L.cum_prefill[e];
+                uint64_t decode = L.cum_decode[e];
+                if (prefill > 0 && decode == 0) {
+                    // Prefill-only expert, mark as eviction candidate
+                    L.slot_state[k] = 0; // remains probationary, eligible for eviction
+                } else if (decode > 0 && L.dwell[k] >= 64) {
+                    // Decode-used expert with sufficient dwell, protect it
+                    L.slot_state[k] = 1;
+                }
+            }
+        }
+    }
+
+    // Apply decode profile budgets to device tiers
+    for (auto & D : g_device_tiers) {
+        if (g_decode_profile.expert_cache_budget_per_device > 0) {
+            D.expert_cache_budget = g_decode_profile.expert_cache_budget_per_device;
+        }
+        if (g_decode_profile.graph_scratch_budget_per_device > 0) {
+            D.graph_scratch_budget = g_decode_profile.graph_scratch_budget_per_device;
+        }
+        if (g_decode_profile.kv_budget > 0) {
+            D.kv_budget = g_decode_profile.kv_budget;
+        }
+    }
+
+    g_runtime_state = RUNTIME_DECODE;
+    TIER_LOG("[expert-tier] transition complete: now in DECODE state\n");
+    return true;
+}
+
+void llama_expert_tier_force_reload_decode() {
+    TIER_LOG("[expert-tier] force_reload_decode: full runtime reload requested\n");
+
+    // In a full reload, we would:
+    // 1. Flush all staging buffers
+    // 2. Reset expert cache to decode profile
+    // 3. Reload weights according to decode placement
+    // For now, this is a no-op that transitions to decode state
+    // Full implementation requires backend-specific reload logic
+
+    g_runtime_state = RUNTIME_DECODE;
+    TIER_LOG("[expert-tier] force_reload_decode: now in DECODE state (weights not reloaded)\n");
+}
+
+void llama_expert_tier_dump_runtime_state() {
+    TIER_LOG("[expert-tier] runtime state dump:\n");
+    TIER_LOG("  state = %s\n",
+        g_runtime_state == RUNTIME_PREFILL ? "PREFILL" :
+        g_runtime_state == RUNTIME_TRANSITION ? "TRANSITION" :
+        g_runtime_state == RUNTIME_DECODE ? "DECODE" : "IDLE");
+    TIER_LOG("  prefill profile:\n");
+    TIER_LOG("    expert_cache_budget_per_device = %zu\n", g_prefill_profile.expert_cache_budget_per_device);
+    TIER_LOG("    graph_scratch_budget_per_device = %zu\n", g_prefill_profile.graph_scratch_budget_per_device);
+    TIER_LOG("    kv_budget = %zu\n", g_prefill_profile.kv_budget);
+    TIER_LOG("    staging_budget = %zu\n", g_prefill_profile.staging_budget);
+    TIER_LOG("    cpu_moe_count = %d\n", g_prefill_profile.cpu_moe_count);
+    TIER_LOG("    batch = %d\n", g_prefill_profile.batch);
+    TIER_LOG("    ubatch = %d\n", g_prefill_profile.ubatch);
+    TIER_LOG("    threads = %d\n", g_prefill_profile.threads);
+    TIER_LOG("    threads_batch = %d\n", g_prefill_profile.threads_batch);
+    TIER_LOG("  decode profile:\n");
+    TIER_LOG("    expert_cache_budget_per_device = %zu\n", g_decode_profile.expert_cache_budget_per_device);
+    TIER_LOG("    graph_scratch_budget_per_device = %zu\n", g_decode_profile.graph_scratch_budget_per_device);
+    TIER_LOG("    kv_budget = %zu\n", g_decode_profile.kv_budget);
+    TIER_LOG("    staging_budget = %zu\n", g_decode_profile.staging_budget);
+    TIER_LOG("    cpu_moe_count = %d\n", g_decode_profile.cpu_moe_count);
+    TIER_LOG("    batch = %d\n", g_decode_profile.batch);
+    TIER_LOG("    ubatch = %d\n", g_decode_profile.ubatch);
+    TIER_LOG("    threads = %d\n", g_decode_profile.threads);
+    TIER_LOG("    threads_batch = %d\n", g_decode_profile.threads_batch);
+}
+
+}

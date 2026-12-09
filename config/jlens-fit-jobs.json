@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "root": "/home/gabe/models",
+  "fitting_policy": {
+    "reference_checkpoint": "exact official high-precision checkpoint",
+    "calibration_sequences": 1000,
+    "calibration_tokens": 128,
+    "fit_host_preference": "h200_if_available",
+    "rule": "A lens is model/checkpoint specific. Never borrow a related-model lens.",
+    "quant_use": "Convert lens results to layer/tensor-bank sensitivity scores. Current GGUF 3-D expert banks do not permit independent bit width per individual expert without bank splitting.",
+    "fit_artifact_portable": true
+  },
+  "jobs": {
+    "qwen36_35b_a3b": {
+      "status": "public_exact",
+      "lens": "jlens/Qwen3.6-35B-A3B/lens.pt",
+      "source": "source/Qwen3.6-35B-A3B"
+    },
+    "qwen3_coder_next": {
+      "status": "fit_required",
+      "lens": "jlens/Qwen3-Coder-Next/lens.pt",
+      "source": "source/Qwen3-Coder-Next",
+      "output_scores": "jlens/Qwen3-Coder-Next/layer-scores.json"
+    },
+    "qwen35_122b_a10b": {
+      "status": "fit_required",
+      "lens": "jlens/Qwen3.5-122B-A10B/lens.pt",
+      "source": "source/Qwen3.5-122B-A10B",
+      "output_scores": "jlens/Qwen3.5-122B-A10B/layer-scores.json"
+    },
+    "deepseek_v4_flash": {
+      "status": "public_exact",
+      "lens": "jlens/DeepSeek-V4-Flash-0731/lens.pt",
+      "source": "source/DeepSeek-V4-Flash-0731",
+      "rectangular_mhc": true
+    },
+    "glm52": {
+      "status": "external_exact_or_refit",
+      "lens": "jlens/GLM-5.2-FP8/lens.pt",
+      "source": "source/GLM-5.2-FP8"
+    },
+    "qwen38_27b": {
+      "status": "fit_required",
+      "lens": "jlens/Qwen3.8-27B/lens.pt",
+      "source": "source/Qwen3.8-27B",
+      "output_scores": "jlens/Qwen3.8-27B/layer-scores.json",
+      "model_type": "dense",
+      "calibration_mix": {
+        "coding": 0.50,
+        "reasoning": 0.20,
+        "long_document": 0.20,
+        "multimodal": 0.10
+      },
+      "context_lengths": [8192, 32768, 65536, 131072, 196608, 262144]
+    }
+  }
+}
