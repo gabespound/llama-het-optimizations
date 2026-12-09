@@ -191,19 +191,6 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
-// Qwen3.8 Flash Next PLE lookup-only 2-bit format.
-// 32-value blocks make ne0=160 exactly 5 blocks/row.
-// Codebook: {-1, -1/3, +1/3, +1} * d.
-// Storage + GET_ROWS only; intentionally no GEMM/vector-dot kernel.
-#define QK_PLE_Q2_32 32
-typedef struct {
-    ggml_half d;
-    uint8_t qs[QK_PLE_Q2_32 / 4];
-} block_ple_q2_32;
-static_assert(sizeof(block_ple_q2_32) == sizeof(ggml_half) + QK_PLE_Q2_32 / 4,
-              "wrong ple_q2_32 block size/padding");
-
-
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta
@@ -1144,7 +1131,7 @@ GGML_TABLE_END()
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-#if defined(GGML_COMMON_IMPL_C)
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
 GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,

@@ -42,7 +42,8 @@ def _apply_over_grouped_rows(func: Callable[[np.ndarray], np.ndarray], arr: np.n
 # round away from zero
 # ref: https://stackoverflow.com/a/59143326/22827863
 def np_roundf(n: np.ndarray) -> np.ndarray:
-    a = abs(n)
+    # np.abs, not abs(): numpy < 2.3 on Python 3.14 can write abs() in place into n when the caller passes a temporary (numpy/numpy#28681), dropping the sign
+    a = np.abs(n)
     floored = np.floor(a)
     b = floored + np.floor(2 * (a - floored))
     return np.sign(n) * b
@@ -201,150 +202,6 @@ class __Quant(ABC):
         else:
             return cls.__dequantize_array(tensor)
 
-
-def _fp8_lut(ebits: int, mbits: int, bias: int, finite_only: bool) -> np.ndarray:
-    out = np.empty(256, dtype=np.float32)
-    emask, mmask = (1 << ebits) - 1, (1 << mbits) - 1
-    for v in range(256):
-        sign = -1.0 if (v & 0x80) else 1.0
-        e, m = (v >> mbits) & emask, v & mmask
-        if e == 0:
-            y = 0.0 if m == 0 else np.ldexp(m / float(1 << mbits), 1 - bias)
-        elif e == emask and not finite_only:
-            y = np.inf if m == 0 else np.nan
-        elif e == emask and finite_only and m == mmask:
-            y = np.nan
-        else:
-            y = np.ldexp(1.0 + m / float(1 << mbits), e - bias)
-        out[v] = sign * y
-    return out
-
-class _F8Base:
-    """Raw one-byte FP8 numerical storage (no implicit scale header)."""
-    LUT: np.ndarray
-
-    @classmethod
-    def _quantize_scalar_blocks(cls, blocks: np.ndarray) -> np.ndarray:
-        x = blocks.astype(np.float32, copy=False)
-        pos_bits = np.arange(128, dtype=np.uint8)
-        pos = cls.LUT[:128]
-        valid = np.isfinite(pos)
-        pos_bits, pos = pos_bits[valid], pos[valid]
-        order = np.argsort(pos)
-        vals, bits = pos[order], pos_bits[order]
-        flat_x = x.reshape(-1)
-        flat = np.abs(flat_x)
-        out = np.empty(flat.size, dtype=np.uint8)
-        chunk = 1 << 20
-        for i in range(0, flat.size, chunk):
-            z = flat[i:i+chunk]
-            j = np.searchsorted(vals, z, side='left')
-            j = np.clip(j, 0, len(vals)-1)
-            jm = np.maximum(j-1, 0)
-            choose_m = np.abs(z-vals[jm]) <= np.abs(vals[j]-z)
-            jj = np.where(choose_m, jm, j)
-            q = bits[jj]
-            src = flat_x[i:i+chunk]
-            q |= (np.signbit(src).astype(np.uint8) << 7)
-            q[np.isnan(src)] = np.uint8(0x7f)
-            out[i:i+chunk] = q
-        return out.reshape(blocks.shape)
-
-
-    @classmethod
-    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
-        x = np.asarray(blocks, dtype=np.float32)
-
-        if x.shape[-1] != 128:
-            raise ValueError(
-                f"{cls.__name__}: expected 128 values/block, "
-                f"got {x.shape[-1]}"
-            )
-
-        original_shape = x.shape
-        x = x.reshape(-1, 128)
-
-        # Match ggml_fp32_to_fp8_block_ref():
-        # ignore non-finite values when finding amax.
-        finite_abs = np.where(
-            np.isfinite(x),
-            np.abs(x),
-            np.float32(0.0),
-        )
-
-        amax = finite_abs.max(axis=1).astype(np.float32)
-
-        d = np.where(
-            amax > 0.0,
-            amax / np.float32(cls.QMAX),
-            np.float32(1.0),
-        ).astype(np.float32)
-
-        scaled = x / d[:, None]
-
-        q = (
-            cls._quantize_scalar_blocks(scaled)
-            .astype(np.uint8, copy=False)
-            .reshape(-1, 128)
-        )
-
-        out = np.empty((x.shape[0], 132), dtype=np.uint8)
-
-        out[:, :4] = (
-            d.astype("<f4", copy=False)
-            .view(np.uint8)
-            .reshape(-1, 4)
-        )
-
-        out[:, 4:] = q
-
-        return out.reshape(original_shape[:-1] + (132,))
-
-    @classmethod
-    def _dequantize_scalar_blocks(cls, blocks: np.ndarray) -> np.ndarray:
-        return cls.LUT[blocks.astype(np.uint8)].astype(np.float32, copy=False)
-
-
-    @classmethod
-    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
-        raw = np.asarray(blocks, dtype=np.uint8)
-
-        if raw.shape[-1] != 132:
-            raise ValueError(
-                f"{cls.__name__}: expected 132 bytes/block, "
-                f"got {raw.shape[-1]}"
-            )
-
-        flat = raw.reshape(-1, 132)
-
-        # First four bytes are native GGUF little-endian float32 scale.
-        d = (
-            flat[:, :4]
-            .copy()
-            .view("<f4")
-            .reshape(-1)
-            .astype(np.float32, copy=False)
-        )
-
-        q = flat[:, 4:]
-
-        vals = (
-            cls._dequantize_scalar_blocks(q)
-            .astype(np.float32, copy=False)
-            .reshape(-1, 128)
-        )
-
-        vals *= d[:, None]
-
-        return vals.reshape(raw.shape[:-1] + (128,))
-
-class F8_E4M3(_F8Base, __Quant, qtype=GGMLQuantizationType.F8_E4M3):
-    LUT = _fp8_lut(4, 3, 7, True)
-    QMAX = 448.0
-
-class F8_E5M2(_F8Base, __Quant, qtype=GGMLQuantizationType.F8_E5M2):
-    LUT = _fp8_lut(5, 2, 15, False)
-    QMAX = 57344.0
 
 class BF16(__Quant, qtype=GGMLQuantizationType.BF16):
     @classmethod
@@ -798,6 +655,59 @@ class TQ2_0(__Quant, qtype=GGMLQuantizationType.TQ2_0):
         return (d * qs.astype(np.float32))
 
 
+class Q1_0(__Quant, qtype=GGMLQuantizationType.Q1_0):
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        # sequential sum like the C reference, np.sum uses pairwise summation and can round differently
+        d = np.cumsum(abs(blocks), axis=-1, dtype=np.float32)[..., -1:] / np.float32(cls.block_size)
+        qs = np.packbits(blocks >= 0, axis=-1, bitorder="little")
+
+        d = d.astype(np.float16).view(np.uint8)
+
+        return np.concatenate([d, qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        d, qs = np.hsplit(blocks, [2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        qs = np.unpackbits(qs, axis=-1, bitorder="little")
+
+        return np.where(qs != 0, d, -d)
+
+
+class Q2_0(__Quant, qtype=GGMLQuantizationType.Q2_0):
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d = abs(blocks).max(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore"):
+            id = np.where(d == 0, 0, 1 / d)
+        qs = (np_roundf(blocks * id) + 1).clip(0, 3).astype(np.uint8)
+
+        qs = qs.reshape((n_blocks, -1, 4)) << np.array([0, 2, 4, 6], dtype=np.uint8)
+        qs = qs[..., 0] | qs[..., 1] | qs[..., 2] | qs[..., 3]
+
+        d = d.astype(np.float16).view(np.uint8)
+
+        return np.concatenate([d, qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, qs = np.hsplit(blocks, [2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        qs = qs.reshape((n_blocks, -1, 1)) >> np.array([0, 2, 4, 6], dtype=np.uint8)
+        qs = (qs & 0x03).reshape((n_blocks, -1)).astype(np.int8) - np.int8(1)
+
+        return (d * qs.astype(np.float32))
+
+
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
     # e2m1 values (doubled)
     # ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
@@ -906,6 +816,23 @@ class NVFP4(__Quant, qtype=GGMLQuantizationType.NVFP4):
         vals = np.take_along_axis(kvalues, vals, axis=-1)
 
         return (d * vals.astype(np.float32)).reshape(n_super, 64)
+
+
+class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        bits = blocks.astype(np.uint8)
+        sign = np.where(bits & 0x80, np.float32(-1.0), np.float32(1.0))
+        magnitude = bits & 0x7F
+        exponent = magnitude >> 3
+        mantissa = magnitude & 0x07
+        values = np.where(
+            exponent == 0,
+            np.ldexp(mantissa.astype(np.float32), -9),
+            np.ldexp(1.0 + mantissa.astype(np.float32) / 8.0, exponent.astype(np.int32) - 7),
+        )
+        values = np.where(magnitude == 0x7F, np.nan, sign * values)
+        return values.astype(np.float32, copy=False)
 
 
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):

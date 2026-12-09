@@ -39,10 +39,6 @@ GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * f
 
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
-// Explicit H200 medium-tier registration: pins host RAM and returns a CUDA UVA alias.
-// Unlike the generic registration helper this is not gated by GGML_CUDA_REGISTER_HOST.
-GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer_mapped(void * buffer, size_t size, void ** device_alias);
-GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer_mapped(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 

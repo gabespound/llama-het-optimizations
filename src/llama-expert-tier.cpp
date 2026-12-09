@@ -1500,7 +1500,7 @@ static void r47_init_remote_layers(const llama_model & model) {
     g_r47_remote_devices.assign(g_device_tiers.size(), {});
     if (!r47_remote_pair_eligible()) return;
     const int n_expert = (int)model.hparams.n_expert;
-    const int n_used = std::max(1, (int)model.hparams.n_expert_used);
+    const int n_used = std::max(1, (int)model.hparams.n_expert_used());
     const bool require_atlas = env_truthy("LLAMA_R47_REMOTE_REQUIRE_ATLAS", true);
     const double max_nrmse = std::max(0.0, r47_env_double("LLAMA_R47_MAX_NRMSE", 0.08));
     const double min_saving = std::max(0.0, r47_env_double("LLAMA_R47_REMOTE_MIN_SAVING_US", 0.5));
@@ -2503,7 +2503,7 @@ static void pred_init(const llama_model & model) {
         }
         pred_layer pl;
         pl.il = il;
-        pl.n_routed = model.hparams.n_expert_used;
+        pl.n_routed = model.hparams.n_expert_used();
         pl.norm.resize(ne0);
         pl.gate.resize((size_t) n_exp*ne0);
         ggml_backend_tensor_get(norm, pl.norm.data(), 0, ne0*sizeof(float));
@@ -4950,7 +4950,7 @@ static void tier_register_h200_runtime(const llama_model & model) {
         d.abi_version = GGML_CUDA_H200_MOE_ABI_VERSION;
         d.cuda_device = cuda_ordinal;
         d.layer_id = il;
-        d.n_expert_used = (int32_t) model.hparams.n_expert_used;
+        d.n_expert_used = (int32_t) model.hparams.n_expert_used();
         d.gate = lm.ffn_gate_exps;
         d.up = lm.ffn_up_exps;
         d.down = lm.ffn_down_exps;
@@ -5431,9 +5431,9 @@ void init(const llama_model & model) {
     // only for A/B rollback.
     const bool r460_unique_sentinels = env_truthy("LLAMA_EXPERT_R460_UNIQUE_SENTINELS", true);
     const int r460_route_sentinels = r460_unique_sentinels
-        ? std::max(1, (int) model.hparams.n_expert_used) : 1;
+        ? std::max(1, (int) model.hparams.n_expert_used()) : 1;
     TIER_LOG("resident: R4.6.0 unique MMID sentinels=%d topk=%d enabled=%d\n",
-            r460_route_sentinels, (int) model.hparams.n_expert_used, r460_unique_sentinels ? 1 : 0);
+            r460_route_sentinels, (int) model.hparams.n_expert_used(), r460_unique_sentinels ? 1 : 0);
     std::unordered_map<const ggml_tensor *, enum ggml_type> planned_hot_types;
     // Partial slots may need a sentinel-safe execution representation; full
     // resident layers always use canonical/native bytes. Keep both costs.
@@ -7202,7 +7202,7 @@ void init(const llama_model & model) {
             }
             const size_t page = 4096;
             g_stage_stride = max_slot > 0 ? (max_slot + page - 1) & ~(page - 1) : 0;
-            size_t ring_bytes = (size_t) model.hparams.n_expert_used*g_stage_stride;
+            size_t ring_bytes = (size_t) model.hparams.n_expert_used()*g_stage_stride;
             if (const char * e = getenv("LLAMA_EXPERT_PREAD_RING_MB")) {
                 ring_bytes = (size_t) (atof(e)*1048576.0);
             }
